@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "agent-loop-runtime: a plan, act, observe, reflect loop runtime with budgets, guardrails, trace replay, and checkpoint resume"
+type: software
+authors:
+  - name: "agent-loop-runtime contributors"
+version: 0.1.0
+date-released: 2026-12-24
+license: MIT
+keywords:
+  - agent loop
+  - guardrails
+  - budgets
+  - trace replay
+  - checkpointing
+  - evaluation
+abstract: >-
+  A dependency-free Python runtime for the plan, act, observe, reflect
+  loop. It provides a tool registry with schema validation, step,
+  token, cost, and time budgets, allowlist, retry, loop-detection, and
+  no-progress guardrails, a failure taxonomy, trace recording with
+  replay, and checkpoint and resume. Deterministic mock examples and a
+  seeded evaluation compare the full loop against a single-shot
+  baseline on data cleaning, research synthesis, and ticket triage
+  tasks.

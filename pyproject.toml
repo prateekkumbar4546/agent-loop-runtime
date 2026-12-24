@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-loop-runtime"
+version = "0.1.0"
+description = "Plan, act, observe, reflect loop runtime with budgets, guardrails, trace replay, and checkpoint resume. Standard library only."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["agent-loop", "guardrails", "budgets", "trace-replay", "checkpointing", "evaluation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.optional-dependencies]
+# No runtime dependencies. Tests use unittest from the standard library.
+
+[tool.setuptools]
+packages = ["agent_loop_runtime"]

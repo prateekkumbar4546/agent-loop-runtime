@@ -1,0 +1,616 @@
+"""Plan, act, observe, reflect loop with budgets and guardrails.
+
+The model is any object with three methods:
+
+- ``plan(task, tool_schemas) -> Plan``
+- ``act(task, plan, history) -> Action``
+- ``reflect(task, plan, history) -> Reflection``
+
+History is the list of past (action, observation) pairs, so a model
+can be stateless and a run can resume from a checkpoint with a fresh
+model instance. The runtime owns everything else: budget charging,
+allowlist and loop checks, tool execution, failure classification,
+trace recording, checkpointing, and stopping criteria.
+
+Stopping criteria, in the order they can fire:
+
+1. The success predicate returns True after an observation.
+2. The model emits a finish action.
+3. The model reflection asks to stop.
+4. A guardrail fires (loop, no progress, retry cap, allowlist is
+   recoverable and does not stop the run by itself).
+5. A budget cap is hit (steps, tokens, cost, time).
+6. The model raises, classified as MODEL_ERROR.
+"""
+
+from __future__ import annotations
+
+import copy
+import enum
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from .budgets import Budget, BudgetTracker, Usage
+from .errors import (
+    BudgetExceededError,
+    CheckpointError,
+    FailureKind,
+    FailureRecord,
+    GuardrailError,
+    classify_exception,
+    make_failure_record,
+)
+from .guardrails import GuardrailConfig, GuardrailState, Guardrails
+from .tools import ToolRegistry
+from .trace import Trace
+
+CHECKPOINT_VERSION = 1
+
+
+class StopReason(str, enum.Enum):
+    FINISHED = "finished"
+    SUCCESS_PREDICATE = "success_predicate"
+    MODEL_STOPPED = "model_stopped"
+    BUDGET = "budget"
+    GUARDRAIL = "guardrail"
+    MODEL_ERROR = "model_error"
+
+
+@dataclass
+class Plan:
+    goal: str
+    steps: list[str] = field(default_factory=list)
+    tokens: int = 0
+    cost_usd: float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Plan":
+        return cls(**data)
+
+
+@dataclass
+class Action:
+    kind: str  # "tool" or "finish"
+    tool_name: str | None = None
+    arguments: dict = field(default_factory=dict)
+    answer: str | None = None
+    rationale: str = ""
+    tokens: int = 0
+    cost_usd: float = 0.0
+
+    @classmethod
+    def tool(
+        cls,
+        tool_name: str,
+        arguments: dict | None = None,
+        rationale: str = "",
+        tokens: int = 0,
+        cost_usd: float = 0.0,
+    ) -> "Action":
+        return cls(
+            kind="tool",
+            tool_name=tool_name,
+            arguments=arguments or {},
+            rationale=rationale,
+            tokens=tokens,
+            cost_usd=cost_usd,
+        )
+
+    @classmethod
+    def finish(
+        cls, answer: str, rationale: str = "", tokens: int = 0, cost_usd: float = 0.0
+    ) -> "Action":
+        return cls(
+            kind="finish",
+            answer=answer,
+            rationale=rationale,
+            tokens=tokens,
+            cost_usd=cost_usd,
+        )
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Action":
+        return cls(**data)
+
+
+@dataclass
+class Observation:
+    tool_name: str
+    ok: bool
+    output: Any = None
+    error: str | None = None
+    error_kind: str | None = None
+    truncated: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Observation":
+        return cls(**data)
+
+
+@dataclass
+class Reflection:
+    made_progress: bool = True
+    note: str = ""
+    should_stop: bool = False
+    tokens: int = 0
+    cost_usd: float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class HistoryEntry:
+    step: int
+    action: Action
+    observation: Observation
+
+    def to_dict(self) -> dict:
+        return {
+            "step": self.step,
+            "action": self.action.to_dict(),
+            "observation": self.observation.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "HistoryEntry":
+        return cls(
+            step=data["step"],
+            action=Action.from_dict(data["action"]),
+            observation=Observation.from_dict(data["observation"]),
+        )
+
+
+class Model(Protocol):
+    def plan(self, task: str, tool_schemas: list[dict]) -> Plan: ...
+
+    def act(self, task: str, plan: Plan, history: list[HistoryEntry]) -> Action: ...
+
+    def reflect(
+        self, task: str, plan: Plan, history: list[HistoryEntry]
+    ) -> Reflection: ...
+
+
+@dataclass
+class RunResult:
+    task: str
+    status: str  # "success", "failure", or "stopped"
+    stop_reason: str
+    answer: str | None
+    plan: Plan
+    history: list[HistoryEntry]
+    usage: Usage
+    failures: list[FailureRecord]
+    trace: Trace
+
+    @property
+    def steps(self) -> int:
+        return self.usage.steps
+
+    def to_dict(self) -> dict:
+        return {
+            "task": self.task,
+            "status": self.status,
+            "stop_reason": self.stop_reason,
+            "answer": self.answer,
+            "plan": self.plan.to_dict(),
+            "history": [entry.to_dict() for entry in self.history],
+            "usage": self.usage.to_dict(),
+            "failures": [failure.to_dict() for failure in self.failures],
+            "trace": self.trace.to_dict(),
+        }
+
+
+@dataclass
+class Checkpoint:
+    task: str
+    plan: Plan
+    history: list[HistoryEntry]
+    usage: Usage
+    guardrail_state: GuardrailState
+    failures: list[FailureRecord]
+    trace: Trace
+    version: int = CHECKPOINT_VERSION
+
+    def to_dict(self) -> dict:
+        return {
+            "version": self.version,
+            "task": self.task,
+            "plan": self.plan.to_dict(),
+            "history": [entry.to_dict() for entry in self.history],
+            "usage": self.usage.to_dict(),
+            "guardrail_state": self.guardrail_state.to_dict(),
+            "failures": [failure.to_dict() for failure in self.failures],
+            "trace": self.trace.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Checkpoint":
+        if data.get("version") != CHECKPOINT_VERSION:
+            raise CheckpointError(
+                f"unsupported checkpoint version: {data.get('version')!r}"
+            )
+        try:
+            return cls(
+                task=data["task"],
+                plan=Plan.from_dict(data["plan"]),
+                history=[HistoryEntry.from_dict(item) for item in data["history"]],
+                usage=Usage.from_dict(data["usage"]),
+                guardrail_state=GuardrailState.from_dict(data["guardrail_state"]),
+                failures=[
+                    FailureRecord.from_dict(item) for item in data.get("failures", [])
+                ],
+                trace=Trace.from_dict(data["trace"]),
+                version=data["version"],
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CheckpointError(f"corrupt checkpoint: {exc}") from exc
+
+    def save(self, path: str | Path) -> None:
+        """Atomic write: a crash mid-write never leaves a torn file."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(
+            json.dumps(self.to_dict(), indent=2, sort_keys=True, default=str) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, target)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Checkpoint":
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise CheckpointError(f"cannot read checkpoint: {exc}") from exc
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise CheckpointError(f"checkpoint is not valid JSON: {exc}") from exc
+        return cls.from_dict(data)
+
+
+class AgentLoop:
+    def __init__(
+        self,
+        model: Model,
+        registry: ToolRegistry,
+        budget: Budget | None = None,
+        guardrails: GuardrailConfig | None = None,
+        success_predicate: Callable[[list[HistoryEntry]], bool] | None = None,
+        time_fn: Callable[[], float] = time.monotonic,
+    ):
+        self.model = model
+        self.registry = registry
+        self.budget = budget if budget is not None else Budget()
+        self.guardrail_config = guardrails if guardrails is not None else GuardrailConfig()
+        self.success_predicate = success_predicate
+        self.time_fn = time_fn
+
+    def run(
+        self,
+        task: str,
+        checkpoint_path: str | Path | None = None,
+        resume_from: str | Path | Checkpoint | None = None,
+    ) -> RunResult:
+        """Run the loop, optionally checkpointing after every step.
+
+        With ``resume_from``, plan, history, usage, guardrail state,
+        and trace are restored and the loop continues where it left
+        off. Usage carries over, so pass a budget that covers the
+        whole run, not just the resumed part. Stateful tools are the
+        caller's responsibility: supply a registry whose tool state
+        matches the point the checkpoint was taken at, or design tools
+        so their state can be rebuilt from history.
+        """
+        started = self.time_fn()
+        if resume_from is not None:
+            checkpoint = (
+                resume_from
+                if isinstance(resume_from, Checkpoint)
+                else Checkpoint.load(resume_from)
+            )
+            if checkpoint.task != task:
+                raise CheckpointError(
+                    "checkpoint task does not match the requested task"
+                )
+            plan = checkpoint.plan
+            history = list(checkpoint.history)
+            failures = list(checkpoint.failures)
+            trace = checkpoint.trace
+            tracker = BudgetTracker(self.budget, copy.deepcopy(checkpoint.usage))
+            guardrails = Guardrails(
+                self.guardrail_config, copy.deepcopy(checkpoint.guardrail_state)
+            )
+            # Elapsed time from the earlier segment counts against the
+            # time budget, so back-date the start by the saved usage.
+            started -= tracker.usage.elapsed_seconds
+        else:
+            history = []
+            failures = []
+            trace = Trace(task=task)
+            tracker = BudgetTracker(self.budget)
+            guardrails = Guardrails(self.guardrail_config)
+            try:
+                plan = self.model.plan(task, self.registry.schemas())
+                tracker.charge(tokens=plan.tokens, cost_usd=plan.cost_usd)
+            except BudgetExceededError as exc:
+                plan = Plan(goal=task)
+                return self._finish(
+                    task, "failure", StopReason.BUDGET, None, plan, history,
+                    tracker, failures, trace, exc,
+                )
+            except Exception as exc:
+                plan = Plan(goal=task)
+                return self._finish(
+                    task, "failure", StopReason.MODEL_ERROR, None, plan, history,
+                    tracker, failures, trace, exc, FailureKind.MODEL_ERROR,
+                )
+            trace.record("plan", 0, plan.to_dict())
+
+        status = "failure"
+        stop_reason = StopReason.BUDGET
+        answer: str | None = None
+
+        while True:
+            step = tracker.usage.steps + 1
+            try:
+                tracker.check_time(self.time_fn() - started)
+                tracker.charge_step()
+            except BudgetExceededError as exc:
+                failures.append(
+                    make_failure_record(exc.kind, str(exc), tracker.usage.steps)
+                )
+                status, stop_reason = "failure", StopReason.BUDGET
+                break
+
+            try:
+                action = self.model.act(task, plan, list(history))
+                tracker.charge(tokens=action.tokens, cost_usd=action.cost_usd)
+            except BudgetExceededError as exc:
+                failures.append(make_failure_record(exc.kind, str(exc), step))
+                status, stop_reason = "failure", StopReason.BUDGET
+                break
+            except Exception as exc:
+                failures.append(
+                    make_failure_record(FailureKind.MODEL_ERROR, str(exc), step)
+                )
+                status, stop_reason = "failure", StopReason.MODEL_ERROR
+                break
+
+            trace.record("act", step, action.to_dict())
+
+            if action.kind == "finish":
+                answer = action.answer
+                status, stop_reason = "success", StopReason.FINISHED
+                break
+            if action.kind != "tool" or not action.tool_name:
+                failures.append(
+                    make_failure_record(
+                        FailureKind.MODEL_ERROR,
+                        f"invalid action kind: {action.kind!r}",
+                        step,
+                    )
+                )
+                status, stop_reason = "failure", StopReason.MODEL_ERROR
+                break
+
+            observation, fatal = self._execute(
+                action, step, tracker, guardrails, failures
+            )
+            trace.record("observe", step, observation.to_dict())
+            history.append(HistoryEntry(step=step, action=action, observation=observation))
+
+            if fatal is not None:
+                status, stop_reason = "failure", fatal
+                break
+
+            if self.success_predicate is not None and self.success_predicate(
+                list(history)
+            ):
+                status, stop_reason = "success", StopReason.SUCCESS_PREDICATE
+                answer = answer or "success predicate satisfied"
+                self._save_checkpoint(
+                    checkpoint_path, task, plan, history, tracker, guardrails,
+                    failures, trace,
+                )
+                break
+
+            try:
+                reflection = self.model.reflect(task, plan, list(history))
+                tracker.charge(tokens=reflection.tokens, cost_usd=reflection.cost_usd)
+            except BudgetExceededError as exc:
+                failures.append(make_failure_record(exc.kind, str(exc), step))
+                status, stop_reason = "failure", StopReason.BUDGET
+                break
+            except Exception as exc:
+                failures.append(
+                    make_failure_record(FailureKind.MODEL_ERROR, str(exc), step)
+                )
+                status, stop_reason = "failure", StopReason.MODEL_ERROR
+                break
+            trace.record("reflect", step, reflection.to_dict())
+
+            self._save_checkpoint(
+                checkpoint_path, task, plan, history, tracker, guardrails,
+                failures, trace,
+            )
+
+            if reflection.should_stop:
+                status, stop_reason = "stopped", StopReason.MODEL_STOPPED
+                break
+            try:
+                guardrails.record_progress(reflection.made_progress)
+            except GuardrailError as exc:
+                failures.append(make_failure_record(exc.kind, str(exc), step))
+                status, stop_reason = "failure", StopReason.GUARDRAIL
+                break
+
+        tracker.usage.elapsed_seconds = max(
+            tracker.usage.elapsed_seconds, self.time_fn() - started
+        )
+        trace.record(
+            "stop",
+            tracker.usage.steps,
+            {"status": status, "stop_reason": stop_reason.value, "answer": answer},
+        )
+        self._save_checkpoint(
+            checkpoint_path, task, plan, history, tracker, guardrails, failures, trace
+        )
+        return RunResult(
+            task=task,
+            status=status,
+            stop_reason=stop_reason.value,
+            answer=answer,
+            plan=plan,
+            history=history,
+            usage=tracker.usage,
+            failures=failures,
+            trace=trace,
+        )
+
+    def _execute(
+        self,
+        action: Action,
+        step: int,
+        tracker: BudgetTracker,
+        guardrails: Guardrails,
+        failures: list[FailureRecord],
+    ) -> tuple[Observation, StopReason | None]:
+        """Run one tool action. Returns (observation, fatal stop or None).
+
+        Recoverable failures (unknown tool, allowlist, validation, tool
+        error) become observations the model can react to. Guardrail
+        and budget failures are fatal to the run.
+        """
+        tool_name = action.tool_name or ""
+        try:
+            fingerprint = guardrails.check_before_action(tool_name, action.arguments)
+        except GuardrailError as exc:
+            failures.append(
+                make_failure_record(exc.kind, str(exc), step, tool_name)
+            )
+            return (
+                Observation(tool_name, False, error=str(exc), error_kind=exc.kind.value),
+                StopReason.GUARDRAIL,
+            )
+        except Exception as exc:  # allowlist denial: recoverable
+            kind = classify_exception(exc)
+            failures.append(make_failure_record(kind, str(exc), step, tool_name))
+            return (
+                Observation(tool_name, False, error=str(exc), error_kind=kind.value),
+                None,
+            )
+
+        try:
+            spec = self.registry.get(tool_name)
+            tracker.charge(
+                tokens=spec.tokens_per_call, cost_usd=spec.cost_usd_per_call
+            )
+        except BudgetExceededError as exc:
+            failures.append(make_failure_record(exc.kind, str(exc), step, tool_name))
+            return (
+                Observation(tool_name, False, error=str(exc), error_kind=exc.kind.value),
+                StopReason.BUDGET,
+            )
+        except Exception as exc:  # unknown tool: recoverable
+            kind = classify_exception(exc)
+            failures.append(make_failure_record(kind, str(exc), step, tool_name))
+            guardrails.record_action(fingerprint, ok=False)
+            return (
+                Observation(tool_name, False, error=str(exc), error_kind=kind.value),
+                None,
+            )
+
+        try:
+            output = self.registry.call(tool_name, action.arguments)
+        except Exception as exc:
+            kind = classify_exception(exc)
+            failures.append(make_failure_record(kind, str(exc), step, tool_name))
+            guardrails.record_action(fingerprint, ok=False)
+            # Retry cap is enforced here, right after the failure that
+            # crosses it, so a model cannot burn extra steps first.
+            failed = guardrails.state.failed_action_counts.get(fingerprint, 0)
+            if failed > guardrails.config.max_retries:
+                message = (
+                    f"retry cap exceeded for {tool_name}: {failed} failed attempts"
+                )
+                failures.append(
+                    make_failure_record(
+                        FailureKind.RETRY_EXHAUSTED, message, step, tool_name
+                    )
+                )
+                return (
+                    Observation(
+                        tool_name, False, error=str(exc), error_kind=kind.value
+                    ),
+                    StopReason.GUARDRAIL,
+                )
+            return (
+                Observation(tool_name, False, error=str(exc), error_kind=kind.value),
+                None,
+            )
+
+        guardrails.record_action(fingerprint, ok=True)
+        truncated = False
+        if isinstance(output, str):
+            output, truncated = guardrails.truncate_observation(output)
+        else:
+            # Keep outputs JSON-serializable for trace and checkpoint.
+            try:
+                json.dumps(output)
+            except (TypeError, ValueError):
+                output = str(output)
+                output, truncated = guardrails.truncate_observation(output)
+        return Observation(tool_name, True, output=output, truncated=truncated), None
+
+    def _save_checkpoint(
+        self, path, task, plan, history, tracker, guardrails, failures, trace
+    ) -> None:
+        if path is None:
+            return
+        Checkpoint(
+            task=task,
+            plan=plan,
+            history=list(history),
+            usage=copy.deepcopy(tracker.usage),
+            guardrail_state=copy.deepcopy(guardrails.state),
+            failures=list(failures),
+            trace=trace,
+        ).save(path)
+        trace.record("checkpoint", tracker.usage.steps, {"path": str(path)})
+
+    def _finish(
+        self, task, status, stop_reason, answer, plan, history, tracker,
+        failures, trace, exc, kind=None,
+    ) -> RunResult:
+        failures.append(
+            make_failure_record(kind or classify_exception(exc), str(exc), 0)
+        )
+        trace.record(
+            "stop", 0, {"status": status, "stop_reason": stop_reason.value}
+        )
+        return RunResult(
+            task=task,
+            status=status,
+            stop_reason=stop_reason.value,
+            answer=answer,
+            plan=plan,
+            history=history,
+            usage=tracker.usage,
+            failures=failures,
+            trace=trace,
+        )

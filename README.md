@@ -1,0 +1,258 @@
+# agent-loop-runtime
+
+A small, dependency-free runtime for the plan, act, observe, reflect
+loop, with the controls that make a loop safe to run unattended:
+budgets, guardrails, a failure taxonomy, trace recording with replay,
+and checkpoint and resume.
+
+Python 3.10 or newer, standard library only. No network calls. The
+model is an interface you implement; the repo ships a deterministic
+mock model so every example, test, and eval runs offline and
+reproducibly.
+
+## Why
+
+A loop that can call tools needs more than a while statement. It needs
+a hard cap on steps, tokens, cost, and time. It needs to stop when it
+repeats itself, when it stops making progress, and when a tool keeps
+failing. It needs a record of what happened that can be replayed
+against the tools later, and a way to resume after an interruption
+without resetting its safety counters. This package is that layer,
+kept small enough to read in one sitting.
+
+## Quick start
+
+```bash
+python3 examples/run_examples.py
+python3 eval/run_eval.py
+python3 -m unittest discover -s tests
+```
+
+```python
+from agent_loop_runtime import AgentLoop, Budget, GuardrailConfig
+from agent_loop_runtime.examples import make_ticket_triage
+
+bundle = make_ticket_triage()
+loop = AgentLoop(
+    model=bundle.model,
+    registry=bundle.registry,
+    budget=Budget(max_steps=30, max_tokens=20000, max_cost_usd=1.0),
+    guardrails=GuardrailConfig(max_retries=2, max_repeated_action=3),
+)
+result = loop.run(bundle.task, checkpoint_path="checkpoint.json")
+print(result.status, result.stop_reason, result.answer)
+print(result.usage)
+```
+
+## The loop
+
+Each run moves through four phases:
+
+1. **Plan.** The model receives the task and the public tool schemas
+   and returns a plan. Plan tokens and cost are charged to the budget.
+2. **Act.** The model receives the task, the plan, and the full
+   history of past actions and observations, and returns either a
+   tool action or a finish action with the final answer.
+3. **Observe.** The runtime checks the allowlist, retry cap, and loop
+   detector, validates arguments against the tool schema, charges the
+   tool call to the budget, runs the handler, and records the result
+   as an observation. Recoverable failures become observations the
+   model can react to instead of crashing the run.
+4. **Reflect.** The model reports whether the step made progress.
+   Consecutive no-progress reflections trip the no-progress guardrail.
+   A reflection can also ask to stop.
+
+History is passed in full on every call, so models can be stateless.
+That is what makes checkpoint and resume work with a fresh model
+instance.
+
+## Stopping criteria
+
+A run stops for exactly one recorded reason:
+
+| Stop reason | Meaning |
+|---|---|
+| `finished` | The model emitted a finish action. |
+| `success_predicate` | A caller-supplied predicate over history returned True. |
+| `model_stopped` | A reflection asked to stop. |
+| `budget` | A step, token, cost, or time cap was hit. |
+| `guardrail` | Loop detection, no-progress, or the retry cap fired. |
+| `model_error` | The model raised or returned an invalid action. |
+
+## Budgets
+
+`Budget(max_steps, max_tokens, max_cost_usd, max_seconds)` caps four
+resources. Charges are checked before they are applied: a charge that
+would cross a cap raises instead of silently overshooting, and usage
+stays at its pre-charge value so checkpoints remain truthful. Model
+calls declare their token and cost charges on the plan, action, and
+reflection objects. Tools declare `tokens_per_call` and
+`cost_usd_per_call` on their spec. The clock is injectable, which
+keeps time-budget tests deterministic.
+
+## Tools and schemas
+
+Tools register with a name, a description, and a parameter schema in a
+small documented subset of JSON Schema: `type`, `properties`,
+`required`, `additionalProperties`, `items`, `enum`, `minimum`,
+`maximum`, `minLength`, and `minItems`. Unknown schema keywords are
+rejected at registration time so a typo cannot silently disable a
+check. Arguments are validated before the handler runs, and the
+handler receives a deep copy so it cannot mutate the recorded action.
+
+## Guardrails
+
+`GuardrailConfig` controls four protections plus observation size:
+
+- **Allowlist.** `allowed_tools` restricts which registered tools may
+  run. A denied call is a recoverable observation, not a crash.
+- **Max retries.** The same failing action may be retried up to
+  `max_retries` times before the run stops with `retry_exhausted`.
+- **Loop detection.** The same tool with identical arguments may run
+  at most `max_repeated_action` times. A two-action cycle (A, B, A, B)
+  is also detected even when each action is under its own cap.
+- **No progress.** `max_no_progress` consecutive reflections reporting
+  no progress stop the run.
+- **Observation truncation.** Long string outputs are truncated before
+  the model sees them, with the truncation flagged on the observation.
+
+Guardrail state is plain JSON data and is stored in checkpoints, so a
+resumed run keeps its loop and retry counters instead of resetting
+them.
+
+## Failure taxonomy
+
+Every failure is classified into one `FailureKind`: `tool_not_found`,
+`tool_not_allowed`, `validation_error`, `tool_error`,
+`retry_exhausted`, `loop_detected`, `no_progress`, `budget_steps`,
+`budget_tokens`, `budget_cost`, `budget_time`, `model_error`,
+`checkpoint_error`, `replay_mismatch`, or `unknown`. Each kind carries
+two flags: whether retrying the identical action could plausibly
+succeed, and whether the model can recover by choosing a different
+action. Validation and allowlist failures are recoverable but not
+retryable, because the same arguments would fail the same way. Budget
+and guardrail failures end the run by design. Callers branch on the
+kind instead of matching message text.
+
+## Trace recording and replay
+
+Every phase transition is recorded as a JSON-serializable trace event.
+`Trace.save` and `Trace.load` persist a run. `replay_trace(trace,
+registry)` re-executes the recorded tool actions against a fresh
+registry and compares each new observation with the recorded one,
+including matching failure kinds for failed calls. Replay never calls
+a model. It answers a narrower question: do the tools still behave
+the way the trace says they did? That catches tool changes and
+non-determinism after the fact. For stateful tools, build the replay
+registry from the same factory so it starts in the same state.
+
+## Checkpoint and resume
+
+Pass `checkpoint_path` to `run` and the runtime writes an atomic JSON
+checkpoint after every step and at the end of the run. Pass
+`resume_from` with that path to continue: plan, history, usage,
+guardrail state, failures, and trace are restored. Usage carries
+over, so the resumed budget must cover the whole run, not just the
+remaining part. Elapsed time from the earlier segment counts against
+the time budget. Stateful tool state is the caller's responsibility:
+supply a registry whose state matches the checkpoint point, or design
+tools whose state can be rebuilt from history. A checkpoint whose
+task does not match, whose version is unsupported, or whose JSON is
+corrupt raises `CheckpointError` instead of resuming into a bad state.
+
+## Example tasks
+
+Three deterministic examples ship in `agent_loop_runtime.examples`.
+Each factory returns a fresh bundle of task, registry, model, and
+state, which is what makes replay and seeded evaluation possible.
+
+- **Data cleaning.** Inspect, dedupe by id, normalize names, emails,
+  and ages, then validate. Unparseable ages are flagged in the final
+  answer instead of being silently dropped.
+- **Research synthesis.** Keyword search over a mock corpus, fetch the
+  top documents, synthesize with citations, and abstain when nothing
+  is relevant.
+- **Ticket triage.** List tickets, classify each by keyword rules,
+  assign to the suggested team, and validate that none are left.
+
+The example models are simple rule-based policies driven by history.
+They show the shape of the loop (inspect before acting, react to
+observations, validate before finishing) without pretending to be a
+language model.
+
+## Evaluation: loop versus single-shot
+
+`eval/run_eval.py` runs both sides on identical seeded tasks, 10 per
+family by default. Definitions matter, so they are stated plainly:
+
+- **Loop** is the full runtime with tools, observations, reflection,
+  budgets, and guardrails.
+- **Single-shot** is one model call with the input visible but no
+  tools, no observations, and no revision. Its heuristics encode
+  assumed one-pass error modes: no validation drops in data cleaning,
+  one title-match citation in research, subject-line-only triage.
+  Those are assumptions, not measured model behavior.
+
+The mock tools encode the task rules, so this eval measures loop
+mechanics, not model quality. Scores are mean task scores from 0 to
+1; perfect rate is the share of tasks scoring exactly 1.0.
+
+Results for seed 42, 30 tasks:
+
+| Scope | Side | Score | Perfect | Steps | Tokens | Cost (USD) |
+|---|---|---|---|---|---|---|
+| overall | loop | 0.9819 | 0.9000 | 6.67 | 738.0 | 0.006200 |
+| overall | single-shot | 0.6978 | 0.1000 | 1.00 | 150.0 | 0.001500 |
+| data cleaning | loop | 0.9857 | 0.9000 | 5.00 | 550.0 | 0.004700 |
+| data cleaning | single-shot | 0.7749 | 0.0000 | 1.00 | 150.0 | 0.001500 |
+| research synthesis | loop | 0.9600 | 0.8000 | 3.80 | 432.0 | 0.003620 |
+| research synthesis | single-shot | 0.7000 | 0.2000 | 1.00 | 150.0 | 0.001500 |
+| ticket triage | loop | 1.0000 | 1.0000 | 11.20 | 1232.0 | 0.010280 |
+| ticket triage | single-shot | 0.6183 | 0.1000 | 1.00 | 150.0 | 0.001500 |
+
+Reading the table honestly: the loop scores higher on every family
+and costs more on every family, roughly 5x the tokens overall and
+over 8x on ticket triage. The loop is not perfect either. Its losses
+come from unparseable ages it can flag but not fix, and a
+two-document fetch cap that limits citation recall when three
+documents are relevant. Single-shot still gets 10 percent of tasks
+exactly right, mostly research queries with one obvious document.
+Where one pass already suffices, the loop buys little for its cost.
+Where the task needs inspection, feedback, or validation, the loop
+earns it. Try other seeds with `--seed` and larger samples with
+`--tasks-per-family`; the pattern holds but the exact numbers move.
+
+## Project layout
+
+```
+agent_loop_runtime/
+  runtime.py      loop, stopping criteria, checkpoint and resume
+  tools.py        tool registry and schema validation
+  budgets.py      step, token, cost, and time budgets
+  guardrails.py   allowlist, retries, loop and no-progress detection
+  errors.py       failure taxonomy
+  trace.py        trace recording and replay
+  mock_model.py   deterministic mock and scripted models
+  examples.py     data cleaning, research, ticket triage
+  evaluation.py   seeded loop versus single-shot eval
+examples/run_examples.py
+eval/run_eval.py
+tests/            unittest suite, no third-party packages
+```
+
+## Limitations
+
+- The mock model is rule-based. A real model integration implements
+  the same three methods and declares its own token and cost charges.
+- Schema support is a subset of JSON Schema by design. Patterns,
+  formats, and nested combinators are out of scope and rejected loudly
+  rather than ignored.
+- Checkpoint resume does not snapshot stateful tool internals.
+- Loop detection keys on identical arguments. A model that varies
+  arguments cosmetically while making no progress is caught by the
+  no-progress guardrail only if its reflections report honestly, or by
+  the step budget otherwise.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

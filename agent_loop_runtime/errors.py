@@ -1,0 +1,156 @@
+"""Failure taxonomy for the agent loop runtime.
+
+Every failure the runtime can produce is classified into one
+``FailureKind``. The taxonomy answers three questions for each kind:
+is it worth retrying the same action, is the run recoverable if the
+model changes course, and which component owns the fault. Callers can
+branch on the kind instead of matching exception message text.
+"""
+
+from __future__ import annotations
+
+import enum
+from dataclasses import asdict, dataclass
+
+
+class FailureKind(str, enum.Enum):
+    TOOL_NOT_FOUND = "tool_not_found"
+    TOOL_NOT_ALLOWED = "tool_not_allowed"
+    VALIDATION_ERROR = "validation_error"
+    TOOL_ERROR = "tool_error"
+    RETRY_EXHAUSTED = "retry_exhausted"
+    LOOP_DETECTED = "loop_detected"
+    NO_PROGRESS = "no_progress"
+    BUDGET_STEPS = "budget_steps"
+    BUDGET_TOKENS = "budget_tokens"
+    BUDGET_COST = "budget_cost"
+    BUDGET_TIME = "budget_time"
+    MODEL_ERROR = "model_error"
+    CHECKPOINT_ERROR = "checkpoint_error"
+    REPLAY_MISMATCH = "replay_mismatch"
+    UNKNOWN = "unknown"
+
+
+# Kinds where repeating the identical action could plausibly succeed.
+# Validation and allowlist failures are deterministic, so a retry of the
+# same arguments would fail the same way and is never useful.
+RETRYABLE_KINDS = frozenset({FailureKind.TOOL_ERROR})
+
+# Kinds after which the model may still recover by choosing a different
+# action. Budget and guardrail kinds end the run by design.
+RECOVERABLE_KINDS = frozenset(
+    {
+        FailureKind.TOOL_NOT_FOUND,
+        FailureKind.TOOL_NOT_ALLOWED,
+        FailureKind.VALIDATION_ERROR,
+        FailureKind.TOOL_ERROR,
+    }
+)
+
+BUDGET_KINDS = frozenset(
+    {
+        FailureKind.BUDGET_STEPS,
+        FailureKind.BUDGET_TOKENS,
+        FailureKind.BUDGET_COST,
+        FailureKind.BUDGET_TIME,
+    }
+)
+
+GUARDRAIL_KINDS = frozenset(
+    {
+        FailureKind.RETRY_EXHAUSTED,
+        FailureKind.LOOP_DETECTED,
+        FailureKind.NO_PROGRESS,
+        FailureKind.TOOL_NOT_ALLOWED,
+    }
+)
+
+
+class RuntimeFailure(Exception):
+    """Base class for failures that carry a taxonomy kind."""
+
+    kind = FailureKind.UNKNOWN
+
+    def __init__(self, message: str, kind: FailureKind | None = None):
+        super().__init__(message)
+        if kind is not None:
+            self.kind = kind
+
+
+class ToolNotFoundError(RuntimeFailure):
+    kind = FailureKind.TOOL_NOT_FOUND
+
+
+class ToolNotAllowedError(RuntimeFailure):
+    kind = FailureKind.TOOL_NOT_ALLOWED
+
+
+class ToolValidationError(RuntimeFailure):
+    kind = FailureKind.VALIDATION_ERROR
+
+
+class ToolExecutionError(RuntimeFailure):
+    kind = FailureKind.TOOL_ERROR
+
+
+class BudgetExceededError(RuntimeFailure):
+    """Raised with one of the BUDGET_* kinds."""
+
+
+class GuardrailError(RuntimeFailure):
+    """Raised with one of the guardrail kinds."""
+
+
+class ModelError(RuntimeFailure):
+    kind = FailureKind.MODEL_ERROR
+
+
+class CheckpointError(RuntimeFailure):
+    kind = FailureKind.CHECKPOINT_ERROR
+
+
+@dataclass
+class FailureRecord:
+    kind: str
+    message: str
+    step: int
+    tool_name: str | None = None
+    retryable: bool = False
+    recoverable: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "FailureRecord":
+        return cls(**data)
+
+
+def classify_exception(exc: BaseException) -> FailureKind:
+    """Map an exception to a taxonomy kind.
+
+    RuntimeFailure subclasses carry their kind. Plain ValueError and
+    TypeError from tool handlers are treated as tool errors, because
+    argument validation happens before the handler runs, so a type
+    error inside a handler is the tool's fault, not the caller's.
+    """
+    if isinstance(exc, RuntimeFailure):
+        return exc.kind
+    if isinstance(exc, KeyError):
+        return FailureKind.TOOL_NOT_FOUND
+    if isinstance(exc, TimeoutError):
+        return FailureKind.BUDGET_TIME
+    return FailureKind.TOOL_ERROR
+
+
+def make_failure_record(
+    kind: FailureKind, message: str, step: int, tool_name: str | None = None
+) -> FailureRecord:
+    return FailureRecord(
+        kind=kind.value,
+        message=message,
+        step=step,
+        tool_name=tool_name,
+        retryable=kind in RETRYABLE_KINDS,
+        recoverable=kind in RECOVERABLE_KINDS,
+    )
