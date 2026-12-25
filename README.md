@@ -25,6 +25,7 @@ kept small enough to read in one sitting.
 ```bash
 python3 examples/run_examples.py
 python3 eval/run_eval.py
+python3 eval/run_loop_detection_eval.py
 python3 -m unittest discover -s tests
 ```
 
@@ -108,9 +109,12 @@ handler receives a deep copy so it cannot mutate the recorded action.
   run. A denied call is a recoverable observation, not a crash.
 - **Max retries.** The same failing action may be retried up to
   `max_retries` times before the run stops with `retry_exhausted`.
-- **Loop detection.** The same tool with identical arguments may run
-  at most `max_repeated_action` times. A two-action cycle (A, B, A, B)
-  is also detected even when each action is under its own cap.
+- **Loop detection.** The same tool with the same arguments may run
+  at most `max_repeated_action` times, judged on canonicalised
+  arguments so cosmetic variation does not reset the count. A
+  two-action cycle (A, B, A, B) is also detected even when each
+  action is under its own cap, and repeated near-duplicate calls are
+  caught by the similarity layer described below.
 - **No progress.** `max_no_progress` consecutive reflections reporting
   no progress stop the run.
 - **Observation truncation.** Long string outputs are truncated before
@@ -119,6 +123,72 @@ handler receives a deep copy so it cannot mutate the recorded action.
 Guardrail state is plain JSON data and is stored in checkpoints, so a
 resumed run keeps its loop and retry counters instead of resetting
 them.
+
+### Near-duplicate loop detection
+
+Exact matching is easy to evade. A model that is stuck can keep
+issuing what is really the same call while changing the letter case,
+adding a filler word, reordering the query, jittering a limit, or
+attaching a fresh request id each time. Loop detection therefore has
+two layers.
+
+The first layer canonicalises arguments before fingerprinting.
+Strings are unicode-normalised and case-folded, punctuation and a
+small closed set of filler words are dropped, whitespace collapses,
+numeric forms unify (`"10"`, `10`, and `10.0` are the same), scalar
+lists are sorted, and top-level volatile keys such as `request_id`,
+`trace_id`, and `timestamp` are dropped when other arguments remain.
+A plain `id` or `ticket_id` is never treated as volatile, because
+changing it usually means working on a different record.
+Canonicalisation is for detection only: the tool handler always
+receives the original arguments. Cosmetic retries of a failing call
+also count against the retry cap, for the same reason.
+
+The second layer compares each call with recent calls to the same
+tool. Arguments flatten into features (one per string token, one per
+other scalar, each tagged with its argument path) and similarity is
+the Dice coefficient over those feature sets: 1.0 for the same
+tokens in any order, about 0.89 for a five-token query with one
+token added, 0.0 for no shared features. When
+`max_near_duplicate_action` earlier calls inside the recent window
+score at or above `near_duplicate_threshold`, the next similar call
+stops the run with `loop_detected`. `argument_similarity(a, b)` and
+`canonicalize_arguments(args)` are exported so callers can inspect
+the same numbers the guardrail uses.
+
+Similarity is a judgement call, so the layer is built to stay out of
+the way of legitimately varied calls:
+
+- Only calls to the same tool inside the last 16 actions count.
+  Similar calls spread over a long run are separate episodes.
+- A minimum amount of argument evidence is required. One differing
+  argument, such as a single id or value, can never be a near
+  duplicate on its own.
+- The near-duplicate cap defaults to 4, one higher than the exact
+  repeat cap of 3, and the threshold defaults to 0.85. Distinct
+  template queries that differ in one term, such as configuring two
+  different systems, score below it.
+- Two progress shapes are exempt when every other argument is
+  identical: a numeric argument moving strictly in one direction
+  (page 1, 2, 3, or a widening limit), and an id argument taking a
+  fresh value on every call (batch work over distinct records).
+  Jitter such as a limit going 10, 11, 10 is not monotonic and is
+  not exempt, and repeating an id breaks the batch exemption.
+
+```python
+guardrails = GuardrailConfig(
+    max_repeated_action=3,        # exact or cosmetic repeats
+    max_near_duplicate_action=4,  # similar calls; 0 disables the layer
+    near_duplicate_threshold=0.85,
+    canonicalize_arguments=True,  # off restores exact fingerprinting
+)
+```
+
+The exemptions are a deliberate trade. A model could evade the
+similarity layer by always inventing a fresh id or stepping a
+counter, but that behaviour is indistinguishable from real batch
+and pagination work, so the guardrail lets it pass and leaves it to
+the step budget and the no-progress check.
 
 ## Failure taxonomy
 
@@ -222,6 +292,44 @@ Where the task needs inspection, feedback, or validation, the loop
 earns it. Try other seeds with `--seed` and larger samples with
 `--tasks-per-family`; the pattern holds but the exact numbers move.
 
+## Evaluation: near-duplicate loop detection
+
+`eval/run_loop_detection_eval.py` replays scripted call sequences
+through the guardrails, eight calls each. Evasion sequences keep
+issuing the same call with varied arguments. Legitimate sequences
+look similar but make progress: pagination, offsets, batch work
+over distinct ids, distinct and template queries, query refinement,
+sequential values, distinct document fetches, and a widening limit.
+Three hard evasion families are included on purpose and reported
+separately: a short query with a random suffix, a short query with
+a synonym swapped in, and a full paraphrase. Each sequence also runs
+against the previous behaviour, exact argument fingerprinting with
+no similarity layer.
+
+Results for seed 42, 10 sequences per family:
+
+| Scope | Current | Exact only |
+|---|---|---|
+| Standard evasion caught | 70/70 | 0/70 |
+| Hard evasion caught | 0/30 | 0/30 |
+| Legitimate sequences flagged | 0/90 | 0/90 |
+
+Cosmetic and volatile-key evasion stops at the fourth call, through
+the canonical fingerprint. Word order, numeric jitter, random
+suffixes on longer queries, one swapped word in a long query, and
+optional-argument churn stop at the fifth call, through the
+similarity layer. The hard families are missed entirely, and that
+is the honest boundary of the approach: a two-token query plus a
+fresh suffix scores 0.8, below the 0.85 threshold that keeps
+distinct template queries unflagged, and a paraphrase shares too
+few tokens for any feature overlap method. Lowering the threshold
+would catch more of the hard families and start flagging legitimate
+template-style work. The sequences are synthetic templates with
+seeded variation, so this measures the detector against the call
+shapes it was designed for, not against a real model. Other seeds
+give the same counts; the phrase and decoration choices change, the
+similarity arithmetic does not.
+
 ## Project layout
 
 ```
@@ -235,8 +343,10 @@ agent_loop_runtime/
   mock_model.py   deterministic mock and scripted models
   examples.py     data cleaning, research, ticket triage
   evaluation.py   seeded loop versus single-shot eval
+  loop_detection_eval.py  seeded near-duplicate detection eval
 examples/run_examples.py
 eval/run_eval.py
+eval/run_loop_detection_eval.py
 tests/            unittest suite, no third-party packages
 ```
 
@@ -248,10 +358,14 @@ tests/            unittest suite, no third-party packages
   formats, and nested combinators are out of scope and rejected loudly
   rather than ignored.
 - Checkpoint resume does not snapshot stateful tool internals.
-- Loop detection keys on identical arguments. A model that varies
-  arguments cosmetically while making no progress is caught by the
-  no-progress guardrail only if its reflections report honestly, or by
-  the step budget otherwise.
+- Loop detection is lexical, not semantic. Cosmetic variation,
+  reordering, jitter, and small additions to longer arguments are
+  caught, but a genuine paraphrase, a synonym swap in a short
+  query, or a random suffix on a short query stays below the
+  similarity threshold. Those cases still depend on honest
+  no-progress reflections or the step budget. Calls that always
+  carry a fresh id or a stepping counter are exempt by design,
+  because they look exactly like batch and pagination work.
 
 ## License
 

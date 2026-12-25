@@ -12,7 +12,13 @@ from .errors import (
     ToolValidationError,
     classify_exception,
 )
-from .guardrails import GuardrailConfig, GuardrailState, Guardrails
+from .guardrails import (
+    GuardrailConfig,
+    GuardrailState,
+    Guardrails,
+    argument_similarity,
+    canonicalize_arguments,
+)
 from .mock_model import DeterministicMockModel, ScriptedModel
 from .runtime import (
     Action,
@@ -28,7 +34,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Action",
@@ -61,6 +67,8 @@ __all__ = [
     "Trace",
     "TraceEvent",
     "Usage",
+    "argument_similarity",
+    "canonicalize_arguments",
     "classify_exception",
     "replay_trace",
     "validate_value",

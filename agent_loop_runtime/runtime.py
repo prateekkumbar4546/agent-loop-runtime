@@ -529,7 +529,10 @@ class AgentLoop:
         except Exception as exc:  # unknown tool: recoverable
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
-            guardrails.record_action(fingerprint, ok=False)
+            guardrails.record_action(
+                fingerprint, ok=False, tool_name=tool_name,
+                arguments=action.arguments,
+            )
             return (
                 Observation(tool_name, False, error=str(exc), error_kind=kind.value),
                 None,
@@ -540,7 +543,10 @@ class AgentLoop:
         except Exception as exc:
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
-            guardrails.record_action(fingerprint, ok=False)
+            guardrails.record_action(
+                fingerprint, ok=False, tool_name=tool_name,
+                arguments=action.arguments,
+            )
             # Retry cap is enforced here, right after the failure that
             # crosses it, so a model cannot burn extra steps first.
             failed = guardrails.state.failed_action_counts.get(fingerprint, 0)
@@ -564,7 +570,10 @@ class AgentLoop:
                 None,
             )
 
-        guardrails.record_action(fingerprint, ok=True)
+        guardrails.record_action(
+            fingerprint, ok=True, tool_name=tool_name,
+            arguments=action.arguments,
+        )
         truncated = False
         if isinstance(output, str):
             output, truncated = guardrails.truncate_observation(output)
