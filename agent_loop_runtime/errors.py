@@ -19,6 +19,7 @@ class FailureKind(str, enum.Enum):
     VALIDATION_ERROR = "validation_error"
     TOOL_ERROR = "tool_error"
     RETRY_EXHAUSTED = "retry_exhausted"
+    CIRCUIT_OPEN = "circuit_open"
     LOOP_DETECTED = "loop_detected"
     NO_PROGRESS = "no_progress"
     BUDGET_STEPS = "budget_steps"
@@ -37,13 +38,18 @@ class FailureKind(str, enum.Enum):
 RETRYABLE_KINDS = frozenset({FailureKind.TOOL_ERROR})
 
 # Kinds after which the model may still recover by choosing a different
-# action. Budget and guardrail kinds end the run by design.
+# action. Budget and guardrail kinds end the run by design. A circuit
+# denial is recoverable: the model can use a different tool, or wait
+# out the cooldown and let a later call probe the tool again. It is
+# not retryable, because repeating the call while the circuit is open
+# is denied without running the handler.
 RECOVERABLE_KINDS = frozenset(
     {
         FailureKind.TOOL_NOT_FOUND,
         FailureKind.TOOL_NOT_ALLOWED,
         FailureKind.VALIDATION_ERROR,
         FailureKind.TOOL_ERROR,
+        FailureKind.CIRCUIT_OPEN,
     }
 )
 
@@ -59,6 +65,7 @@ BUDGET_KINDS = frozenset(
 GUARDRAIL_KINDS = frozenset(
     {
         FailureKind.RETRY_EXHAUSTED,
+        FailureKind.CIRCUIT_OPEN,
         FailureKind.LOOP_DETECTED,
         FailureKind.NO_PROGRESS,
         FailureKind.TOOL_NOT_ALLOWED,
@@ -98,7 +105,19 @@ class BudgetExceededError(RuntimeFailure):
 
 
 class GuardrailError(RuntimeFailure):
-    """Raised with one of the guardrail kinds."""
+    """Raised with one of the guardrail kinds. Fatal to the run."""
+
+
+class CircuitOpenError(RuntimeFailure):
+    """A tool call denied because its circuit breaker is open.
+
+    Deliberately not a GuardrailError: a single denial is recoverable,
+    so the model can pivot to another tool. Only repeated attempts
+    against an open circuit end the run, and those raise
+    GuardrailError with the same kind.
+    """
+
+    kind = FailureKind.CIRCUIT_OPEN
 
 
 class ModelError(RuntimeFailure):

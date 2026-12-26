@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.0 - 2026-12-25
+
+Per-tool circuit breaker. A tool whose handler keeps failing with
+varied arguments no longer gets called until the step budget runs
+out; the identical-action retry cap could not see that shape.
+
+- After `circuit_breaker_threshold` consecutive handler failures for
+  one tool (default 5), the breaker opens. Further calls are denied
+  before execution with a recoverable `circuit_open` observation: the
+  handler does not run and no tool tokens or cost are charged, so the
+  model can pivot to a fallback tool. Setting the threshold to 0
+  disables the breaker and restores the previous behaviour.
+- After `circuit_breaker_cooldown_actions` executed actions (default
+  8), the next call is a half-open probe. A successful probe closes
+  the breaker; a failing probe reopens it for another cooldown.
+  Denied calls do not advance the cooldown. After
+  `circuit_breaker_max_blocked_attempts` denied calls (default 3),
+  the next attempt ends the run with `circuit_open`.
+- Only handler failures count. Validation errors, unknown tools, and
+  allowlist denials neither trip nor reset the breaker; a success
+  resets the consecutive count, so intermittent failures never trip
+  it. Other tools are unaffected.
+- New `FailureKind.CIRCUIT_OPEN` (recoverable, not retryable) and
+  `CircuitOpenError`. `Guardrails.circuit_state(tool)` reports
+  closed, open, or half-open. `record_action` gains an optional
+  `failure_kind` argument.
+- Breaker state is plain JSON in guardrail state, so checkpoints
+  carry an open circuit across a resume. Checkpoint format version
+  is unchanged, and older config and state dicts still load. Replay
+  no longer re-executes calls a guardrail denied before execution
+  (allowlist, loop detection, open circuit).
+- New seeded eval, `eval/run_circuit_breaker_eval.py`: across three
+  harm families the failing handler ran 160 times with the breaker
+  and 420 times without, while four legitimate families saw zero
+  denials and full success on both sides (seed 42, 10 scenarios per
+  family, synthetic templates).
+- Test suite grows from 82 to 104 tests.
+
 ## 0.2.0 - 2026-12-25
 
 Near-duplicate loop detection. A model that varies arguments

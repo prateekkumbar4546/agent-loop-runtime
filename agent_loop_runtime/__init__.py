@@ -7,6 +7,7 @@ from .errors import (
     GuardrailError,
     BudgetExceededError,
     CheckpointError,
+    CircuitOpenError,
     ToolNotAllowedError,
     ToolNotFoundError,
     ToolValidationError,
@@ -34,7 +35,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "Action",
@@ -44,6 +45,7 @@ __all__ = [
     "BudgetTracker",
     "Checkpoint",
     "CheckpointError",
+    "CircuitOpenError",
     "DeterministicMockModel",
     "FailureKind",
     "FailureRecord",

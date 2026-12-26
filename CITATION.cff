@@ -4,7 +4,7 @@ title: "agent-loop-runtime: a plan, act, observe, reflect loop runtime with budg
 type: software
 authors:
   - name: "agent-loop-runtime contributors"
-version: 0.2.0
+version: 0.3.0
 date-released: 2026-12-25
 license: MIT
 keywords:

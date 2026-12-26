@@ -1,4 +1,5 @@
-"""Guardrails: allowlist, retry cap, loop detection, no-progress cap.
+"""Guardrails: allowlist, retry cap, circuit breaker, loop detection,
+no-progress cap.
 
 Guardrail state is plain JSON-serializable data so it can ride inside
 a checkpoint and a resumed run keeps the same protections instead of
@@ -13,6 +14,21 @@ call with recent calls to the same tool and counts near duplicates:
 calls whose argument features overlap at or above a similarity
 threshold. That catches a model that keeps rewording the same call
 instead of making progress.
+
+The circuit breaker covers a different failure shape: a tool that
+keeps raising no matter what arguments it gets. The retry cap only
+counts identical actions, so a model can hammer a broken tool with
+varied arguments until the step budget runs out. After a threshold of
+consecutive handler failures the breaker opens for that tool: further
+calls are denied without running the handler or charging the tool
+cost, the model can pivot to another tool, and after a cooldown
+measured in executed actions one probe call is let through. A
+successful probe closes the breaker; a failing probe reopens it for
+another cooldown. Repeated attempts against an open circuit end the
+run, so a model that ignores the denial cannot burn the whole budget
+on blocked calls. Only handler failures count. Validation errors,
+unknown tools, and allowlist denials are the caller's fault, not
+evidence that the tool is down, and a success resets the count.
 
 Near-duplicate detection is deliberately conservative, because
 legitimately varied calls often look similar. It only compares calls
@@ -36,7 +52,12 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
-from .errors import FailureKind, GuardrailError, ToolNotAllowedError
+from .errors import (
+    CircuitOpenError,
+    FailureKind,
+    GuardrailError,
+    ToolNotAllowedError,
+)
 
 # Argument keys whose value is expected to change on every call even
 # when the call itself is the same. They are dropped during
@@ -417,6 +438,22 @@ class GuardrailConfig:
     # Dice similarity at or above which two calls to the same tool
     # count as near duplicates.
     near_duplicate_threshold: float = 0.85
+    # Consecutive handler failures for one tool before its circuit
+    # breaker opens and further calls are denied without running the
+    # handler. Counts failures of that tool only; calls to other
+    # tools in between do not reset it, a success does. Validation
+    # errors and unknown tools do not count. 0 disables the breaker.
+    circuit_breaker_threshold: int = 5
+    # Executed actions (any tool) that must pass after the breaker
+    # opens before one half-open probe call is let through. Denied
+    # calls do not advance the cooldown, so hammering an open circuit
+    # cannot earn a probe. 0 lets the next call probe immediately.
+    circuit_breaker_cooldown_actions: int = 8
+    # Denied calls against an open circuit allowed before the run
+    # stops with circuit_open. Gives the model a few chances to pivot
+    # to another tool without letting it burn the budget on blocked
+    # calls. 0 stops the run on the first denied call.
+    circuit_breaker_max_blocked_attempts: int = 3
 
     def __post_init__(self) -> None:
         if self.max_retries < 0:
@@ -431,6 +468,14 @@ class GuardrailConfig:
             raise ValueError("max_near_duplicate_action must be >= 0")
         if not 0.0 < self.near_duplicate_threshold <= 1.0:
             raise ValueError("near_duplicate_threshold must be in (0, 1]")
+        if self.circuit_breaker_threshold < 0:
+            raise ValueError("circuit_breaker_threshold must be >= 0")
+        if self.circuit_breaker_cooldown_actions < 0:
+            raise ValueError("circuit_breaker_cooldown_actions must be >= 0")
+        if self.circuit_breaker_max_blocked_attempts < 0:
+            raise ValueError(
+                "circuit_breaker_max_blocked_attempts must be >= 0"
+            )
 
     def to_dict(self) -> dict:
         return {
@@ -445,6 +490,13 @@ class GuardrailConfig:
             "volatile_argument_keys": sorted(self.volatile_argument_keys),
             "max_near_duplicate_action": self.max_near_duplicate_action,
             "near_duplicate_threshold": self.near_duplicate_threshold,
+            "circuit_breaker_threshold": self.circuit_breaker_threshold,
+            "circuit_breaker_cooldown_actions": (
+                self.circuit_breaker_cooldown_actions
+            ),
+            "circuit_breaker_max_blocked_attempts": (
+                self.circuit_breaker_max_blocked_attempts
+            ),
         }
 
     @classmethod
@@ -465,6 +517,13 @@ class GuardrailConfig:
             ),
             max_near_duplicate_action=data.get("max_near_duplicate_action", 4),
             near_duplicate_threshold=data.get("near_duplicate_threshold", 0.85),
+            circuit_breaker_threshold=data.get("circuit_breaker_threshold", 5),
+            circuit_breaker_cooldown_actions=data.get(
+                "circuit_breaker_cooldown_actions", 8
+            ),
+            circuit_breaker_max_blocked_attempts=data.get(
+                "circuit_breaker_max_blocked_attempts", 3
+            ),
         )
 
 
@@ -478,6 +537,19 @@ class GuardrailState:
     # oldest first, capped at NEAR_DUPLICATE_WINDOW. Canonical
     # arguments are JSON data, so checkpoints carry them as-is.
     recent_actions: list[dict] = field(default_factory=list)
+    # Circuit breaker state, per tool. All plain JSON data so a
+    # checkpoint carries an open circuit across a resume instead of
+    # resetting it. circuit_opened_at maps a tool to the
+    # recorded_action_count at the moment its breaker opened; its
+    # presence means the circuit is open (or half-open once the
+    # cooldown has passed).
+    tool_consecutive_failures: dict[str, int] = field(default_factory=dict)
+    circuit_opened_at: dict[str, int] = field(default_factory=dict)
+    circuit_blocked_attempts: dict[str, int] = field(default_factory=dict)
+    # Total executed actions recorded. This is the circuit breaker
+    # cooldown clock: denied calls are not recorded and do not
+    # advance it.
+    recorded_action_count: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -489,6 +561,10 @@ class GuardrailState:
                 {"tool": item["tool"], "arguments": item["arguments"]}
                 for item in self.recent_actions
             ],
+            "tool_consecutive_failures": dict(self.tool_consecutive_failures),
+            "circuit_opened_at": dict(self.circuit_opened_at),
+            "circuit_blocked_attempts": dict(self.circuit_blocked_attempts),
+            "recorded_action_count": self.recorded_action_count,
         }
 
     @classmethod
@@ -508,6 +584,14 @@ class GuardrailState:
             consecutive_no_progress=data.get("consecutive_no_progress", 0),
             recent_fingerprints=list(data.get("recent_fingerprints", [])),
             recent_actions=recent_actions[-NEAR_DUPLICATE_WINDOW:],
+            tool_consecutive_failures=dict(
+                data.get("tool_consecutive_failures", {})
+            ),
+            circuit_opened_at=dict(data.get("circuit_opened_at", {})),
+            circuit_blocked_attempts=dict(
+                data.get("circuit_blocked_attempts", {})
+            ),
+            recorded_action_count=data.get("recorded_action_count", 0),
         )
 
 
@@ -530,8 +614,57 @@ class Guardrails:
             arguments, self.config.volatile_argument_keys
         )
 
+    def circuit_state(self, tool_name: str) -> str:
+        """Breaker state for one tool: closed, open, or half_open.
+
+        Half-open means the cooldown has passed and the next call to
+        the tool is let through as a probe. A successful probe closes
+        the breaker; a probe whose handler fails reopens it for
+        another cooldown.
+        """
+        opened_at = self.state.circuit_opened_at.get(tool_name)
+        if opened_at is None or self.config.circuit_breaker_threshold == 0:
+            return "closed"
+        elapsed = self.state.recorded_action_count - opened_at
+        if elapsed >= self.config.circuit_breaker_cooldown_actions:
+            return "half_open"
+        return "open"
+
+    def _check_circuit(self, tool_name: str) -> None:
+        if self.config.circuit_breaker_threshold == 0:
+            return
+        opened_at = self.state.circuit_opened_at.get(tool_name)
+        if opened_at is None:
+            return
+        elapsed = self.state.recorded_action_count - opened_at
+        cooldown = self.config.circuit_breaker_cooldown_actions
+        if elapsed >= cooldown:
+            return  # Half-open: let one probe call through.
+        blocked = self.state.circuit_blocked_attempts.get(tool_name, 0) + 1
+        self.state.circuit_blocked_attempts[tool_name] = blocked
+        failures = self.state.tool_consecutive_failures.get(tool_name, 0)
+        message = (
+            f"circuit open for {tool_name}: {failures} consecutive "
+            f"handler failures; probe allowed after "
+            f"{cooldown - elapsed} more executed actions"
+        )
+        if blocked > self.config.circuit_breaker_max_blocked_attempts:
+            raise GuardrailError(
+                message
+                + f"; {blocked} blocked attempts exceeds the limit of "
+                f"{self.config.circuit_breaker_max_blocked_attempts}",
+                kind=FailureKind.CIRCUIT_OPEN,
+            )
+        raise CircuitOpenError(message)
+
     def check_before_action(self, tool_name: str, arguments: dict) -> str:
-        """Allowlist, retry, and loop checks. Returns the fingerprint.
+        """Allowlist, circuit, retry, and loop checks.
+
+        Returns the action fingerprint. A call denied by an open
+        circuit raises CircuitOpenError, which is recoverable: the
+        handler does not run and the model can choose another tool.
+        Repeated attempts against an open circuit raise
+        GuardrailError instead and end the run.
 
         Loop detection covers three shapes: the same action repeated
         past the cap (judged on canonicalised arguments, so cosmetic
@@ -542,6 +675,7 @@ class Guardrails:
         threshold without a progress shape that explains them.
         """
         self.check_allowed(tool_name)
+        self._check_circuit(tool_name)
         fingerprint = action_fingerprint(
             tool_name,
             arguments,
@@ -605,13 +739,49 @@ class Guardrails:
             kind=FailureKind.LOOP_DETECTED,
         )
 
+    def _record_circuit_outcome(
+        self, tool_name: str, ok: bool, failure_kind: str | None
+    ) -> None:
+        if ok:
+            self.state.tool_consecutive_failures.pop(tool_name, None)
+            self.state.circuit_opened_at.pop(tool_name, None)
+            self.state.circuit_blocked_attempts.pop(tool_name, None)
+            return
+        if failure_kind not in (None, FailureKind.TOOL_ERROR.value):
+            return
+        failures = self.state.tool_consecutive_failures.get(tool_name, 0) + 1
+        self.state.tool_consecutive_failures[tool_name] = failures
+        threshold = self.config.circuit_breaker_threshold
+        if threshold > 0 and failures >= threshold:
+            # Opens the breaker, or reopens it after a failed probe.
+            # The cooldown clock starts at this action, and the model
+            # gets a fresh set of blocked attempts to pivot with.
+            self.state.circuit_opened_at[tool_name] = (
+                self.state.recorded_action_count
+            )
+            self.state.circuit_blocked_attempts[tool_name] = 0
+
     def record_action(
         self,
         fingerprint: str,
         ok: bool,
         tool_name: str | None = None,
         arguments: dict | None = None,
+        failure_kind: str | None = None,
     ) -> None:
+        """Record an executed action and update every counter.
+
+        ``failure_kind`` is the taxonomy kind of a failed call. Only
+        handler failures (``tool_error``, or a failure recorded
+        without a kind) count toward the circuit breaker. Validation
+        errors and unknown tools say nothing about tool health, so
+        they neither trip nor reset the breaker. A success always
+        resets the tool's failure count and closes its circuit,
+        which is what makes a successful half-open probe close it.
+        """
+        self.state.recorded_action_count += 1
+        if tool_name is not None:
+            self._record_circuit_outcome(tool_name, ok, failure_kind)
         self.state.action_counts[fingerprint] = (
             self.state.action_counts.get(fingerprint, 0) + 1
         )

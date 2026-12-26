@@ -24,3 +24,5 @@ jobs:
         run: python eval/run_eval.py --seed 42 --tasks-per-family 10
       - name: Run loop detection eval
         run: python eval/run_loop_detection_eval.py --seed 42 --per-family 10
+      - name: Run circuit breaker eval
+        run: python eval/run_circuit_breaker_eval.py --seed 42 --per-family 10

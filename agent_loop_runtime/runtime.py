@@ -17,8 +17,9 @@ Stopping criteria, in the order they can fire:
 1. The success predicate returns True after an observation.
 2. The model emits a finish action.
 3. The model reflection asks to stop.
-4. A guardrail fires (loop, no progress, retry cap, allowlist is
-   recoverable and does not stop the run by itself).
+4. A guardrail fires (loop, no progress, retry cap, repeated
+   attempts against an open circuit; allowlist and single circuit
+   denials are recoverable and do not stop the run by themselves).
 5. A budget cap is hit (steps, tokens, cost, time).
 6. The model raises, classified as MODEL_ERROR.
 """
@@ -492,9 +493,12 @@ class AgentLoop:
     ) -> tuple[Observation, StopReason | None]:
         """Run one tool action. Returns (observation, fatal stop or None).
 
-        Recoverable failures (unknown tool, allowlist, validation, tool
-        error) become observations the model can react to. Guardrail
-        and budget failures are fatal to the run.
+        Recoverable failures (unknown tool, allowlist, circuit denial,
+        validation, tool error) become observations the model can react
+        to. A circuit denial happens before the tool charge, so a
+        blocked call costs a step and the model call but no tool
+        tokens or cost, and the handler never runs. Guardrail and
+        budget failures are fatal to the run.
         """
         tool_name = action.tool_name or ""
         try:
@@ -507,7 +511,7 @@ class AgentLoop:
                 Observation(tool_name, False, error=str(exc), error_kind=exc.kind.value),
                 StopReason.GUARDRAIL,
             )
-        except Exception as exc:  # allowlist denial: recoverable
+        except Exception as exc:  # allowlist or circuit denial: recoverable
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
             return (
@@ -531,7 +535,7 @@ class AgentLoop:
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
             guardrails.record_action(
                 fingerprint, ok=False, tool_name=tool_name,
-                arguments=action.arguments,
+                arguments=action.arguments, failure_kind=kind.value,
             )
             return (
                 Observation(tool_name, False, error=str(exc), error_kind=kind.value),
@@ -545,7 +549,7 @@ class AgentLoop:
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
             guardrails.record_action(
                 fingerprint, ok=False, tool_name=tool_name,
-                arguments=action.arguments,
+                arguments=action.arguments, failure_kind=kind.value,
             )
             # Retry cap is enforced here, right after the failure that
             # crosses it, so a model cannot burn extra steps first.

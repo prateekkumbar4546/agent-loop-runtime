@@ -26,6 +26,7 @@ kept small enough to read in one sitting.
 python3 examples/run_examples.py
 python3 eval/run_eval.py
 python3 eval/run_loop_detection_eval.py
+python3 eval/run_circuit_breaker_eval.py
 python3 -m unittest discover -s tests
 ```
 
@@ -54,8 +55,9 @@ Each run moves through four phases:
 2. **Act.** The model receives the task, the plan, and the full
    history of past actions and observations, and returns either a
    tool action or a finish action with the final answer.
-3. **Observe.** The runtime checks the allowlist, retry cap, and loop
-   detector, validates arguments against the tool schema, charges the
+3. **Observe.** The runtime checks the allowlist, circuit breaker,
+   retry cap, and loop detector, validates arguments against the tool
+   schema, charges the
    tool call to the budget, runs the handler, and records the result
    as an observation. Recoverable failures become observations the
    model can react to instead of crashing the run.
@@ -77,7 +79,7 @@ A run stops for exactly one recorded reason:
 | `success_predicate` | A caller-supplied predicate over history returned True. |
 | `model_stopped` | A reflection asked to stop. |
 | `budget` | A step, token, cost, or time cap was hit. |
-| `guardrail` | Loop detection, no-progress, or the retry cap fired. |
+| `guardrail` | Loop detection, no-progress, the retry cap, or repeated attempts against an open circuit fired. |
 | `model_error` | The model raised or returned an invalid action. |
 
 ## Budgets
@@ -103,12 +105,17 @@ handler receives a deep copy so it cannot mutate the recorded action.
 
 ## Guardrails
 
-`GuardrailConfig` controls four protections plus observation size:
+`GuardrailConfig` controls five protections plus observation size:
 
 - **Allowlist.** `allowed_tools` restricts which registered tools may
   run. A denied call is a recoverable observation, not a crash.
 - **Max retries.** The same failing action may be retried up to
   `max_retries` times before the run stops with `retry_exhausted`.
+- **Circuit breaker.** A tool whose handler keeps failing, whatever
+  arguments it gets, stops being called after a threshold of
+  consecutive failures. Denied calls do not run the handler or charge
+  the tool cost, and the model can pivot to another tool. Details
+  below.
 - **Loop detection.** The same tool with the same arguments may run
   at most `max_repeated_action` times, judged on canonicalised
   arguments so cosmetic variation does not reset the count. A
@@ -190,19 +197,79 @@ counter, but that behaviour is indistinguishable from real batch
 and pagination work, so the guardrail lets it pass and leaves it to
 the step budget and the no-progress check.
 
+### Per-tool circuit breaker
+
+The retry cap counts identical actions. A tool that is down fails
+with every set of arguments, so a model that keeps varying its calls
+can hammer a broken tool until the step budget runs out, paying the
+tool cost and adding load to whatever is already failing each time.
+The circuit breaker covers that shape, per tool.
+
+After `circuit_breaker_threshold` consecutive handler failures
+(default 5), the breaker opens for that tool. Further calls are
+denied before execution with a recoverable `circuit_open`
+observation: the handler does not run and no tool tokens or cost are
+charged, so the model can pivot to a fallback tool. After
+`circuit_breaker_cooldown_actions` executed actions (default 8, any
+tool), the next call is let through as a half-open probe. A
+successful probe closes the breaker and resets the count; a probe
+whose handler fails reopens it for another cooldown. Denied calls do
+not advance the cooldown, so hammering an open circuit cannot earn a
+probe early. A model that keeps trying anyway stops the run: after
+`circuit_breaker_max_blocked_attempts` denied calls (default 3), the
+next attempt ends the run with `circuit_open` instead of burning the
+rest of the budget on blocked calls.
+
+Only handler failures count. Validation errors, unknown tools, and
+allowlist denials are the caller's fault, not evidence that the tool
+is down, so they neither trip nor reset the breaker. A success
+resets the consecutive count, so intermittent failures that alternate
+with successes never trip it. Calls to other tools in between do not
+reset the count. Breaker state rides in checkpoints, so a resumed
+run inherits an open circuit instead of resetting it, and replay
+never re-executes a denied call. `Guardrails.circuit_state(tool)`
+reports `closed`, `open`, or `half_open` for inspection.
+
+```python
+guardrails = GuardrailConfig(
+    circuit_breaker_threshold=5,          # 0 disables the breaker
+    circuit_breaker_cooldown_actions=8,   # executed actions before a probe
+    circuit_breaker_max_blocked_attempts=3,
+)
+```
+
+The tradeoffs are deliberate. The cooldown counts executed actions,
+not wall-clock time, which keeps runs deterministic and
+checkpoint-safe but means a tool that recovers in seconds still
+waits for other work to happen first; a run with nothing else to do
+gets denials and then stops rather than probing on a timer. The
+threshold counts consecutive failures, not a failure rate, so a tool
+failing half its calls forever never trips it. And with a single
+tool and no fallback, an open circuit ends the run sooner than the
+step budget would have. That is the point when the tool is down, but
+it also cuts off a tool that would have recovered on the sixth call.
+Lower the threshold for expensive or fragile tools, raise it or set
+it to 0 for cheap ones where retrying is harmless. Note also that an
+honest no-progress reflection usually stops a run before five
+consecutive failures; the breaker is the backstop for reflections
+that keep claiming progress, and for runs where other tools succeed
+in between while one tool keeps failing.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
 `tool_not_allowed`, `validation_error`, `tool_error`,
-`retry_exhausted`, `loop_detected`, `no_progress`, `budget_steps`,
+`retry_exhausted`, `circuit_open`, `loop_detected`, `no_progress`,
+`budget_steps`,
 `budget_tokens`, `budget_cost`, `budget_time`, `model_error`,
 `checkpoint_error`, `replay_mismatch`, or `unknown`. Each kind carries
 two flags: whether retrying the identical action could plausibly
 succeed, and whether the model can recover by choosing a different
-action. Validation and allowlist failures are recoverable but not
-retryable, because the same arguments would fail the same way. Budget
-and guardrail failures end the run by design. Callers branch on the
-kind instead of matching message text.
+action. Validation, allowlist, and circuit failures are recoverable
+but not retryable: the same arguments would fail the same way, or
+the call would be denied again while the circuit is open. Budget
+failures and the fatal guardrail failures end the run by design.
+Callers branch on the kind instead of matching message text.
 
 ## Trace recording and replay
 
@@ -210,8 +277,10 @@ Every phase transition is recorded as a JSON-serializable trace event.
 `Trace.save` and `Trace.load` persist a run. `replay_trace(trace,
 registry)` re-executes the recorded tool actions against a fresh
 registry and compares each new observation with the recorded one,
-including matching failure kinds for failed calls. Replay never calls
-a model. It answers a narrower question: do the tools still behave
+including matching failure kinds for failed calls. Calls a guardrail
+denied before execution (allowlist, loop detection, open circuit) are
+not re-executed during replay either, so replay cannot produce side
+effects the original run prevented. Replay never calls a model. It answers a narrower question: do the tools still behave
 the way the trace says they did? That catches tool changes and
 non-determinism after the fact. For stateful tools, build the replay
 registry from the same factory so it starts in the same state.
@@ -330,6 +399,46 @@ shapes it was designed for, not against a real model. Other seeds
 give the same counts; the phrase and decoration choices change, the
 similarity arithmetic does not.
 
+## Evaluation: circuit breaker
+
+`eval/run_circuit_breaker_eval.py` runs scripted failure scenarios
+through the full loop twice, with the default breaker and with it
+disabled, and counts how many times the failing tool's handler
+actually ran. Harm families keep calling a tool that is down.
+Legitimate families fail in ways that should not trip the breaker:
+transient failures below the threshold, intermittent failures,
+repeated validation errors, and recovery found by the half-open
+probe after the cooldown. Reflections always report progress, so the
+no-progress guardrail stays out of the comparison.
+
+Results for seed 42, 10 scenarios per family, mean primary handler
+calls per scenario:
+
+| Family | Kind | Breaker on | Breaker off | Success on | Success off |
+|---|---|---|---|---|---|
+| outage, varied arguments | harm | 5.00 | 20.00 | 0.00 | 1.00 |
+| outage with fallback | harm | 5.00 | 12.00 | 1.00 | 1.00 |
+| probe failure reopens | harm | 6.00 | 10.00 | 0.00 | 1.00 |
+| transient below threshold | legitimate | 3.80 | 3.80 | 1.00 | 1.00 |
+| intermittent failures | legitimate | 12.00 | 12.00 | 1.00 | 1.00 |
+| validation errors | legitimate | 1.00 | 1.00 | 1.00 | 1.00 |
+| recovery after cooldown | legitimate | 6.00 | 6.00 | 1.00 | 1.00 |
+
+Across the harm families the handler ran 160 times with the breaker
+and 420 times without. Legitimate families saw zero circuit denials
+and a 1.00 success rate on both sides. Read the success column
+honestly: in the two harm families without a fallback, the scripted
+model eventually emits a finish action, which counts as success with
+the breaker off after 20 wasted handler calls. With the breaker on,
+the run stops earlier with `circuit_open` instead of letting the
+model declare itself done. Whether that earlier stop is better
+depends on whether a fallback exists; the fallback family shows the
+intended path, where the denial observation makes the model pivot
+after 5 handler calls instead of 12 and the task still succeeds.
+The scenarios are synthetic templates with seeded variation, and the
+handler counts are exact by construction, so this measures the
+breaker mechanics, not a real model or a real outage.
+
 ## Project layout
 
 ```
@@ -344,9 +453,11 @@ agent_loop_runtime/
   examples.py     data cleaning, research, ticket triage
   evaluation.py   seeded loop versus single-shot eval
   loop_detection_eval.py  seeded near-duplicate detection eval
+  circuit_breaker_eval.py  seeded circuit breaker eval
 examples/run_examples.py
 eval/run_eval.py
 eval/run_loop_detection_eval.py
+eval/run_circuit_breaker_eval.py
 tests/            unittest suite, no third-party packages
 ```
 
@@ -358,6 +469,10 @@ tests/            unittest suite, no third-party packages
   formats, and nested combinators are out of scope and rejected loudly
   rather than ignored.
 - Checkpoint resume does not snapshot stateful tool internals.
+- The circuit breaker counts consecutive handler failures, not a
+  failure rate, and its cooldown counts executed actions, not time.
+  A tool failing half its calls never trips it, and a recovered tool
+  is only probed after other work fills the cooldown.
 - Loop detection is lexical, not semantic. Cosmetic variation,
   reordering, jitter, and small additions to longer arguments are
   caught, but a genuine paraphrase, a synonym swap in a short

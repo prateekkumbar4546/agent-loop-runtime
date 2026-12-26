@@ -127,13 +127,29 @@ def _normalize(value: Any) -> Any:
     return json.loads(json.dumps(value, sort_keys=True, default=str))
 
 
+# Failure kinds where the handler never ran because a guardrail
+# denied the call before execution. Replay must not execute those
+# calls either: running a denied call during replay would produce
+# side effects the original run deliberately prevented, and the
+# outcome would not match the recorded denial anyway.
+DENIED_KINDS = frozenset(
+    {
+        FailureKind.TOOL_NOT_ALLOWED.value,
+        FailureKind.LOOP_DETECTED.value,
+        FailureKind.CIRCUIT_OPEN.value,
+    }
+)
+
+
 def replay_trace(trace: Trace, registry: ToolRegistry) -> ReplayReport:
     """Re-run recorded tool actions and compare observations.
 
     The caller supplies a registry in the same initial state as the
     original run (for stateful tools, build a fresh one from the same
     factory). Failed observations match when the replay also fails
-    with the same failure kind.
+    with the same failure kind. Calls a guardrail denied before
+    execution (allowlist, loop detection, open circuit) are not
+    re-executed; they match as denials.
     """
     report = ReplayReport()
     pending: tuple[int, str, dict] | None = None
@@ -148,6 +164,19 @@ def replay_trace(trace: Trace, registry: ToolRegistry) -> ReplayReport:
             step, tool_name, arguments = pending
             pending = None
             expected_ok = event.payload.get("ok", False)
+            expected_kind = event.payload.get("error_kind")
+            if not expected_ok and expected_kind in DENIED_KINDS:
+                report.entries.append(
+                    ReplayEntry(
+                        step=step,
+                        tool_name=tool_name,
+                        matched=True,
+                        expected=expected_kind,
+                        actual=expected_kind,
+                        detail="denied before execution, handler not re-run",
+                    )
+                )
+                continue
             try:
                 actual_output = registry.call(tool_name, copy.deepcopy(arguments))
                 actual_ok, actual_kind = True, None
