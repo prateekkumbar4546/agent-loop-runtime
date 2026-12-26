@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.0 - 2026-12-26
+
+Circuit breaker cooldown backoff. A tool that stays down was probed
+at a fixed rate for the whole run: every cooldown of other work
+earned another handler call against whatever was already failing.
+
+- Each failed half-open probe now grows the cooldown:
+  `circuit_breaker_backoff_multiplier` (default 2.0, rounded up)
+  applied per failed probe, capped at
+  `circuit_breaker_max_cooldown_actions` (default 64 executed
+  actions, 0 for no cap; the cap never shortens the first
+  cooldown). With the defaults the schedule is 8, 16, 32, 64, 64.
+  A successful probe resets the cooldown to the base value, denied
+  calls neither advance nor grow it, and a multiplier of 1.0
+  restores the fixed cooldown. A base cooldown of 0 stays 0. There
+  is no random jitter, so the schedule stays a pure function of the
+  failure history and checkpoints, replay, and evals remain exactly
+  reproducible.
+- New `Guardrails.circuit_cooldown_actions(tool)` reports the
+  current cooldown for an open tool or `None` when closed. The
+  denial observation already stated the remaining wait and now
+  reflects the backed-off value.
+- Current cooldown is plain JSON in guardrail state, so a resumed
+  run inherits the backed-off wait. Checkpoint format version is
+  unchanged, and older config and state dicts still load, reading
+  as the base cooldown.
+- New seeded eval, `eval/run_circuit_backoff_eval.py` (seed 42, 10
+  scenarios per family, 480 step horizon, synthetic templates):
+  long-outage probes fell from 200 with a fixed cooldown to 40 with
+  backoff, while recovery during an outage was detected later
+  (mean delay 33.38 executed actions against 5.60) and 2 of 10
+  runs missed the recovery inside the horizon against 0 of 10.
+  Recovery before the first probe was identical on both sides.
+- Test suite grows from 104 to 120 tests.
+
 ## 0.3.0 - 2026-12-25
 
 Per-tool circuit breaker. A tool whose handler keeps failing with

@@ -27,6 +27,8 @@ python3 examples/run_examples.py
 python3 eval/run_eval.py
 python3 eval/run_loop_detection_eval.py
 python3 eval/run_circuit_breaker_eval.py
+eval/run_circuit_backoff_eval.py
+python3 eval/run_circuit_backoff_eval.py
 python3 -m unittest discover -s tests
 ```
 
@@ -213,7 +215,17 @@ charged, so the model can pivot to a fallback tool. After
 `circuit_breaker_cooldown_actions` executed actions (default 8, any
 tool), the next call is let through as a half-open probe. A
 successful probe closes the breaker and resets the count; a probe
-whose handler fails reopens it for another cooldown. Denied calls do
+whose handler fails reopens it for a longer cooldown: each failed
+probe multiplies the cooldown by `circuit_breaker_backoff_multiplier`
+(default 2.0, rounded up), capped at
+`circuit_breaker_max_cooldown_actions` (default 64, 0 for no cap), so
+a tool that stays down is probed at a decaying rate (8, 16, 32, 64,
+64 executed actions with the defaults) instead of a fixed rate
+forever. A successful probe resets the cooldown to the base value,
+and a multiplier of 1.0 restores the fixed cooldown. There is no
+random jitter: the schedule is a pure function of the failure
+history, which keeps checkpoints, replay, and evals exactly
+reproducible. Denied calls do
 not advance the cooldown, so hammering an open circuit cannot earn a
 probe early. A model that keeps trying anyway stops the run: after
 `circuit_breaker_max_blocked_attempts` denied calls (default 3), the
@@ -235,10 +247,23 @@ guardrails = GuardrailConfig(
     circuit_breaker_threshold=5,          # 0 disables the breaker
     circuit_breaker_cooldown_actions=8,   # executed actions before a probe
     circuit_breaker_max_blocked_attempts=3,
+    circuit_breaker_backoff_multiplier=2.0,  # 1.0 keeps the cooldown fixed
+    circuit_breaker_max_cooldown_actions=64,  # cap; 0 means no cap
 )
 ```
 
-The tradeoffs are deliberate. The cooldown counts executed actions,
+`Guardrails.circuit_cooldown_actions(tool)` reports the current
+cooldown for an open tool, or `None` when the circuit is closed, and
+the denial observation states how many more executed actions must
+pass before a probe is allowed, so the model sees the backed-off
+wait rather than guessing.
+
+The tradeoffs are deliberate. Backoff cuts probe load during a
+long outage but delays noticing a recovery: a tool that heals just
+after a failed probe waits out the grown cooldown, up to the cap,
+before the next probe finds it. Lower the cap, or set the
+multiplier to 1.0, for tools where fast recovery detection matters
+more than probe load. The cooldown counts executed actions,
 not wall-clock time, which keeps runs deterministic and
 checkpoint-safe but means a tool that recovers in seconds still
 waits for other work to happen first; a run with nothing else to do
@@ -439,6 +464,46 @@ The scenarios are synthetic templates with seeded variation, and the
 handler counts are exact by construction, so this measures the
 breaker mechanics, not a real model or a real outage.
 
+## Evaluation: cooldown backoff
+
+`eval/run_circuit_backoff_eval.py` runs the full loop with a model
+that alternates one primary search attempt with one filler action,
+so executed actions keep accruing and probes keep being earned over
+a 480 step horizon. Each seeded scenario runs twice: fixed cooldown
+(multiplier 1.0, the previous behaviour) and default backoff
+(doubling, capped at 64). The blocked-attempt limit is raised on
+both sides so the horizon, not the stop rule, bounds the probe
+count. With the default limit of 3, a model that keeps trying an
+open circuit stops the run long before backoff matters; backoff is
+for patient callers that keep other work going.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Kind | Handler calls fixed | Handler calls backoff | Probes fixed | Probes backoff | Success fixed | Success backoff | Mean detection delay fixed | Mean detection delay backoff |
+|---|---|---|---|---|---|---|---|---|---|
+| long_outage | harm | 25.00 | 9.00 | 200 | 40 | 0.00 | 0.00 | n/a | n/a |
+| recovery_during_outage | tradeoff | 16.20 | 8.80 | 112 | 38 | 1.00 | 0.80 | 5.60 | 33.38 |
+| recovery_at_first_probe | legit | 6.00 | 6.00 | 10 | 10 | 1.00 | 1.00 | 5.50 | 5.50 |
+
+In a long outage, backoff cut probes from 200 to 40 across the
+family, an 80 percent reduction in calls against a tool that is
+down. The cost is in the middle row, and it is not small. When the
+tool recovered at a seeded point during the outage, mean detection
+delay rose from 5.60 to 33.38 executed actions, and 2 of 10 runs
+had not detected the recovery before the horizon ended, against
+0 of 10 with a fixed cooldown. Backoff also made fewer handler
+calls in that family (8.80 against 16.20), which is the same fact
+seen from the other side: fewer probes means less load and slower
+news. Recovery before the first probe is unchanged, because the
+first cooldown is the base value on both sides. Whether the trade
+is worth it depends on the tool: for an expensive or fragile
+downstream, probe load dominates; for a cheap tool whose recovery
+unblocks the task, a lower cap or a fixed cooldown is the better
+setting. The scenarios are synthetic templates with seeded
+variation, and the counts are exact by construction, so this
+measures the cooldown schedule mechanics, not a real model or a
+real outage.
+
 ## Project layout
 
 ```
@@ -454,6 +519,7 @@ agent_loop_runtime/
   evaluation.py   seeded loop versus single-shot eval
   loop_detection_eval.py  seeded near-duplicate detection eval
   circuit_breaker_eval.py  seeded circuit breaker eval
+  circuit_backoff_eval.py  seeded cooldown backoff eval
 examples/run_examples.py
 eval/run_eval.py
 eval/run_loop_detection_eval.py
@@ -472,7 +538,11 @@ tests/            unittest suite, no third-party packages
 - The circuit breaker counts consecutive handler failures, not a
   failure rate, and its cooldown counts executed actions, not time.
   A tool failing half its calls never trips it, and a recovered tool
-  is only probed after other work fills the cooldown.
+  is only probed after other work fills the cooldown. Backoff grows
+  that wait after each failed probe, so recovery detection gets
+  slower the longer the outage lasts, up to the configured cap; the
+  schedule has no jitter, so many runs started together against the
+  same tool probe in step unless their base cooldowns differ.
 - Loop detection is lexical, not semantic. Cosmetic variation,
   reordering, jitter, and small additions to longer arguments are
   caught, but a genuine paraphrase, a synonym swap in a short

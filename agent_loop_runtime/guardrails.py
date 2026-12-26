@@ -24,7 +24,9 @@ calls are denied without running the handler or charging the tool
 cost, the model can pivot to another tool, and after a cooldown
 measured in executed actions one probe call is let through. A
 successful probe closes the breaker; a failing probe reopens it for
-another cooldown. Repeated attempts against an open circuit end the
+a longer cooldown, grown by a backoff multiplier up to a cap, so a
+tool that stays down is probed less and less often instead of at a
+fixed rate forever. Repeated attempts against an open circuit end the
 run, so a model that ignores the denial cannot burn the whole budget
 on blocked calls. Only handler failures count. Validation errors,
 unknown tools, and allowlist denials are the caller's fault, not
@@ -454,6 +456,24 @@ class GuardrailConfig:
     # to another tool without letting it burn the budget on blocked
     # calls. 0 stops the run on the first denied call.
     circuit_breaker_max_blocked_attempts: int = 3
+    # Growth factor for the cooldown after each failed half-open
+    # probe. The first cooldown is circuit_breaker_cooldown_actions;
+    # each probe that fails multiplies the next cooldown by this
+    # factor (rounded up), so a long outage is probed at a decaying
+    # rate instead of a fixed one. A successful probe resets the
+    # cooldown to the base value. 1.0 restores the fixed cooldown.
+    # There is deliberately no random jitter: the cooldown clock
+    # counts executed actions, and keeping the schedule a pure
+    # function of the failure history keeps checkpoints, replay, and
+    # evals exactly reproducible. Callers who need to decorrelate
+    # many independent runs should vary the base cooldown per run.
+    circuit_breaker_backoff_multiplier: float = 2.0
+    # Upper bound for the grown cooldown, in executed actions. The
+    # cap never shortens the first cooldown: if it is below
+    # circuit_breaker_cooldown_actions, the base value wins. 0 means
+    # no cap, so the cooldown keeps growing for as long as probes
+    # keep failing.
+    circuit_breaker_max_cooldown_actions: int = 64
 
     def __post_init__(self) -> None:
         if self.max_retries < 0:
@@ -476,6 +496,17 @@ class GuardrailConfig:
             raise ValueError(
                 "circuit_breaker_max_blocked_attempts must be >= 0"
             )
+        if not math.isfinite(self.circuit_breaker_backoff_multiplier) or (
+            self.circuit_breaker_backoff_multiplier < 1.0
+        ):
+            raise ValueError(
+                "circuit_breaker_backoff_multiplier must be finite "
+                "and >= 1.0"
+            )
+        if self.circuit_breaker_max_cooldown_actions < 0:
+            raise ValueError(
+                "circuit_breaker_max_cooldown_actions must be >= 0"
+            )
 
     def to_dict(self) -> dict:
         return {
@@ -496,6 +527,12 @@ class GuardrailConfig:
             ),
             "circuit_breaker_max_blocked_attempts": (
                 self.circuit_breaker_max_blocked_attempts
+            ),
+            "circuit_breaker_backoff_multiplier": (
+                self.circuit_breaker_backoff_multiplier
+            ),
+            "circuit_breaker_max_cooldown_actions": (
+                self.circuit_breaker_max_cooldown_actions
             ),
         }
 
@@ -524,6 +561,12 @@ class GuardrailConfig:
             circuit_breaker_max_blocked_attempts=data.get(
                 "circuit_breaker_max_blocked_attempts", 3
             ),
+            circuit_breaker_backoff_multiplier=data.get(
+                "circuit_breaker_backoff_multiplier", 2.0
+            ),
+            circuit_breaker_max_cooldown_actions=data.get(
+                "circuit_breaker_max_cooldown_actions", 64
+            ),
         )
 
 
@@ -546,6 +589,10 @@ class GuardrailState:
     tool_consecutive_failures: dict[str, int] = field(default_factory=dict)
     circuit_opened_at: dict[str, int] = field(default_factory=dict)
     circuit_blocked_attempts: dict[str, int] = field(default_factory=dict)
+    # Current required cooldown per open tool, after backoff growth.
+    # Absent means the base cooldown from the config, which is also
+    # how state written before backoff existed is read.
+    circuit_cooldown_actions: dict[str, int] = field(default_factory=dict)
     # Total executed actions recorded. This is the circuit breaker
     # cooldown clock: denied calls are not recorded and do not
     # advance it.
@@ -564,6 +611,7 @@ class GuardrailState:
             "tool_consecutive_failures": dict(self.tool_consecutive_failures),
             "circuit_opened_at": dict(self.circuit_opened_at),
             "circuit_blocked_attempts": dict(self.circuit_blocked_attempts),
+            "circuit_cooldown_actions": dict(self.circuit_cooldown_actions),
             "recorded_action_count": self.recorded_action_count,
         }
 
@@ -590,6 +638,9 @@ class GuardrailState:
             circuit_opened_at=dict(data.get("circuit_opened_at", {})),
             circuit_blocked_attempts=dict(
                 data.get("circuit_blocked_attempts", {})
+            ),
+            circuit_cooldown_actions=dict(
+                data.get("circuit_cooldown_actions", {})
             ),
             recorded_action_count=data.get("recorded_action_count", 0),
         )
@@ -619,16 +670,35 @@ class Guardrails:
 
         Half-open means the cooldown has passed and the next call to
         the tool is let through as a probe. A successful probe closes
-        the breaker; a probe whose handler fails reopens it for
-        another cooldown.
+        the breaker; a probe whose handler fails reopens it for a
+        longer, backed-off cooldown.
         """
         opened_at = self.state.circuit_opened_at.get(tool_name)
         if opened_at is None or self.config.circuit_breaker_threshold == 0:
             return "closed"
         elapsed = self.state.recorded_action_count - opened_at
-        if elapsed >= self.config.circuit_breaker_cooldown_actions:
+        if elapsed >= self._current_cooldown(tool_name):
             return "half_open"
         return "open"
+
+    def _current_cooldown(self, tool_name: str) -> int:
+        return self.state.circuit_cooldown_actions.get(
+            tool_name, self.config.circuit_breaker_cooldown_actions
+        )
+
+    def circuit_cooldown_actions(self, tool_name: str) -> int | None:
+        """Current cooldown for an open tool, or None if closed.
+
+        This is the number of executed actions that must pass after
+        the breaker last opened before a probe is let through. It
+        grows by the backoff multiplier after each failed probe, up
+        to the configured cap, and resets when a call succeeds.
+        """
+        if tool_name not in self.state.circuit_opened_at:
+            return None
+        if self.config.circuit_breaker_threshold == 0:
+            return None
+        return self._current_cooldown(tool_name)
 
     def _check_circuit(self, tool_name: str) -> None:
         if self.config.circuit_breaker_threshold == 0:
@@ -637,7 +707,7 @@ class Guardrails:
         if opened_at is None:
             return
         elapsed = self.state.recorded_action_count - opened_at
-        cooldown = self.config.circuit_breaker_cooldown_actions
+        cooldown = self._current_cooldown(tool_name)
         if elapsed >= cooldown:
             return  # Half-open: let one probe call through.
         blocked = self.state.circuit_blocked_attempts.get(tool_name, 0) + 1
@@ -746,6 +816,7 @@ class Guardrails:
             self.state.tool_consecutive_failures.pop(tool_name, None)
             self.state.circuit_opened_at.pop(tool_name, None)
             self.state.circuit_blocked_attempts.pop(tool_name, None)
+            self.state.circuit_cooldown_actions.pop(tool_name, None)
             return
         if failure_kind not in (None, FailureKind.TOOL_ERROR.value):
             return
@@ -755,7 +826,29 @@ class Guardrails:
         if threshold > 0 and failures >= threshold:
             # Opens the breaker, or reopens it after a failed probe.
             # The cooldown clock starts at this action, and the model
-            # gets a fresh set of blocked attempts to pivot with.
+            # gets a fresh set of blocked attempts to pivot with. A
+            # reopening grows the cooldown by the backoff multiplier,
+            # capped, so repeated failed probes against a tool that
+            # stays down get rarer instead of repeating at the base
+            # rate. A base cooldown of 0 stays 0: the caller asked
+            # for immediate probes.
+            base = self.config.circuit_breaker_cooldown_actions
+            if tool_name in self.state.circuit_opened_at:
+                previous = self._current_cooldown(tool_name)
+                grown = math.ceil(
+                    previous
+                    * self.config.circuit_breaker_backoff_multiplier
+                )
+                if grown == previous and previous > 0 and (
+                    self.config.circuit_breaker_backoff_multiplier > 1.0
+                ):
+                    grown = previous + 1
+                cap = self.config.circuit_breaker_max_cooldown_actions
+                if cap > 0:
+                    grown = min(grown, max(cap, base))
+                self.state.circuit_cooldown_actions[tool_name] = grown
+            else:
+                self.state.circuit_cooldown_actions[tool_name] = base
             self.state.circuit_opened_at[tool_name] = (
                 self.state.recorded_action_count
             )
