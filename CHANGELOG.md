@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.8.0 - 2026-12-27
+
+Prompt prefix cache planning. Whether a model server reuses the
+key-value state of a shared prompt prefix depends on prompt
+structure, request order, and what is allowed into a finite
+cache, and none of that was measurable before sending requests.
+
+- New `PrefixCachePlanner` in `prompt_cache.py`, a pure Python
+  planning and accounting module with no model, GPU, or network.
+  Callers describe prompts as ordered `PromptSegment` values
+  (content key plus token count, so prompt text stays out of
+  plans), supply cache capacity, block size, and a
+  `CacheCostModel` of miss, hit, and write rates per token, and
+  get a `CachePlan` with per-request cached, computed, and
+  written tokens, evictions, and estimated cost, plus JSON via
+  `to_dict()`. Exported `PrefixCachePlanner`, `CacheRequest`,
+  `PromptSegment`, `CacheCostModel`, `CachePlan`, and
+  `PlannedRequest`.
+- The cache model is explicit: reuse is block aligned and must be
+  a contiguous prefix, block identity comes from segment keys and
+  offsets (same content at a different offset is a different
+  block, which can undercount but never invents reuse), and
+  eviction is least recently used over blocks. Rates are caller
+  inputs, never built-in prices.
+- Two mechanisms. Shared-block admission (the default) admits
+  only blocks appearing in at least two requests in the batch,
+  so unique suffixes cannot evict the shared prefix;
+  `admission="all"` is the naive baseline. Cache-aware ordering
+  greedily picks, inside the highest remaining priority tier,
+  the request with the most currently reusable prefix, then the
+  most blocks shared with remaining work, then arrival order.
+  Priority tiers are never crossed. Capacity below one block,
+  duplicate request ids, and negative or non-finite rates are
+  rejected at construction or planning time.
+- New example, `examples/run_prompt_cache_example.py`, and
+  seeded eval, `eval/run_prompt_cache_eval.py` (seed 42, 10
+  scenarios per family, 16 token blocks, unit rates miss 1.0,
+  hit 0.1, write 0.25): interleaved groups sharing 512 token
+  prefixes in a 768 token cache reused 0 mean tokens in arrival
+  order and 5222 planned, cutting mean computed tokens from
+  7798 to 2576 and estimated cost from 9748 to 3354. An already
+  grouped single prefix and a fully unique batch gained no reuse
+  from ordering, with identical computed tokens on both sides,
+  and prefixes larger than the cache reused nothing under either
+  ordering. The eval measures planning mechanics under the
+  stated model, not a real server or workload.
+
 ## 0.7.0 - 2026-12-27
 
 Graceful degradation fallback chains. When a primary tool

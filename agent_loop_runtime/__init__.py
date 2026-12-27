@@ -32,6 +32,14 @@ from .guardrails import (
     canonicalize_arguments,
 )
 from .mock_model import DeterministicMockModel, ScriptedModel
+from .prompt_cache import (
+    CacheCostModel,
+    CachePlan,
+    CacheRequest,
+    PlannedRequest,
+    PrefixCachePlanner,
+    PromptSegment,
+)
 from .runtime import (
     Action,
     AgentLoop,
@@ -46,7 +54,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "Action",
@@ -54,6 +62,9 @@ __all__ = [
     "Budget",
     "BudgetExceededError",
     "BudgetTracker",
+    "CacheCostModel",
+    "CachePlan",
+    "CacheRequest",
     "Checkpoint",
     "CheckpointError",
     "CircuitOpenError",
@@ -76,6 +87,9 @@ __all__ = [
     "HistoryEntry",
     "Observation",
     "Plan",
+    "PlannedRequest",
+    "PrefixCachePlanner",
+    "PromptSegment",
     "Reflection",
     "ReplayReport",
     "RateLimitError",

@@ -3,8 +3,9 @@
 A small, dependency-free runtime for the plan, act, observe, reflect
 loop, with the controls that make a loop safe to run unattended:
 budgets with deadline propagation, graceful degradation fallback
-chains, guardrails including per-tool circuit breakers and rate
-limits, a failure taxonomy, trace
+chains, prompt prefix cache planning with reuse and cost
+accounting, guardrails including per-tool circuit breakers and
+rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
 Python 3.10 or newer, standard library only. No network calls. The
@@ -35,7 +36,11 @@ python3 examples/run_rate_limit_example.py
 python3 eval/run_deadline_eval.py
 python3 examples/run_deadline_example.py
 python3 eval/run_fallback_eval.py
+eval/run_prompt_cache_eval.py
 python3 examples/run_fallback_example.py
+examples/run_prompt_cache_example.py
+python3 eval/run_prompt_cache_eval.py
+python3 examples/run_prompt_cache_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -552,6 +557,89 @@ serving fallback on success or the last attempt on failure, with
 its recorded arguments and slice; earlier attempts are not
 re-run.
 
+## Prompt prefix cache planning
+
+Model servers can reuse the key-value state of a prompt prefix
+when a later request starts with the same tokens, and usually
+charge less for the reused part. Whether reuse happens depends on
+choices the caller makes before sending anything: how the prompt
+splits into a shared prefix and a unique suffix, the order
+requests go out in, and whether unique suffixes may push shared
+prefixes out of a finite cache. `PrefixCachePlanner` plans a
+batch against a simulated prefix cache so those choices can be
+measured first. It is accounting, not serving: no model, no GPU,
+and no network. The caller describes each prompt as ordered
+segments with token counts and supplies the capacity and rates.
+
+```python
+from agent_loop_runtime import (
+    CacheCostModel, CacheRequest, PrefixCachePlanner, PromptSegment,
+)
+
+requests = [
+    CacheRequest(
+        request_id=f"support-{index}",
+        segments=(
+            PromptSegment("system-support", 512),
+            PromptSegment(f"question-{index}", 128),
+        ),
+    )
+    for index in range(3)
+]
+planner = PrefixCachePlanner(
+    capacity_tokens=768,
+    cost_model=CacheCostModel(
+        miss_per_token=1.0, hit_per_token=0.1, write_per_token=0.25
+    ),
+    block_tokens=16,
+)
+planned = planner.plan(requests)  # cache-aware order, shared admission
+naive = planner.plan(requests, order="arrival", admission="all")
+print(planned.cached_tokens, planned.computed_tokens, planned.estimated_cost)
+```
+
+Segment keys identify content without carrying it, so prompt text
+stays out of plans and logs. The cache model is stated plainly.
+Reuse is block aligned, so a shared prefix of 100 tokens with a
+16 token block reuses 96, and a tail that does not fill a block
+is never cached. Reuse is a contiguous prefix: if an early block
+was evicted, later resident blocks do not count, because their
+state was computed on top of the missing part. Block identity
+comes from segment keys and offsets, so the same content at a
+different offset is a different block. That is conservative. It
+can undercount reuse a real tokenizer would find, and it never
+invents reuse that is not there. Eviction is least recently used
+over blocks. Real servers differ in eviction policy, block size,
+and cache sharing, so read the numbers as a comparison between
+orderings under one stated model, not a prediction of a specific
+bill. Rates are caller inputs for the same reason: a provider
+that charges a cache write premium and a read discount sets all
+three rates, and one that folds them into a single input rate
+sets `write_per_token` to 0.
+
+Two mechanisms do the work. Admission decides which computed
+blocks enter the cache. The default, `admission="shared"`, admits
+only blocks that appear in at least two requests in the batch, so
+a long unique suffix cannot evict the shared prefix it rode in
+on. `admission="all"` admits everything and is the naive
+baseline. Shared admission needs the batch up front; a streaming
+caller that cannot see future requests should use `all` and read
+shared-admission numbers as an upper bound. Ordering is greedy:
+at each step, among requests in the highest remaining priority
+tier, the planner picks the one with the most currently reusable
+prefix tokens, breaking ties toward the request whose blocks are
+shared with the most remaining work, then arrival order.
+`CacheRequest.priority` is a hard tier boundary, so urgent work
+stays ahead of batch work and reuse is optimised only inside a
+tier. Greedy is not optimal, and planning is quadratic in batch
+size in the worst case, which suits batches a caller is about to
+send rather than an unbounded stream. Each plan entry records
+cached, computed, and written tokens, evictions, and estimated
+cost at its planned position, and `CachePlan.to_dict()` is plain
+JSON. A capacity that cannot hold one whole block, duplicate
+request ids, and negative or non-finite rates are rejected up
+front instead of producing a plan built on nonsense.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -918,6 +1006,50 @@ synthetic templates with seeded variation, and the counts are
 exact by construction, so this measures the degradation
 mechanics, not a real model or a real tool.
 
+## Evaluation: prompt prefix cache planning
+
+`eval/run_prompt_cache_eval.py` accounts the same synthetic batch
+twice under one cache model (16 token blocks, unit rates: miss
+1.0, hit 0.1, write 0.25 per token): arrival order admitting
+every block, against cache-aware ordering with shared admission.
+The interleaved family alternates two groups that each share a
+512 token system prefix, in a 768 token cache that holds one
+prefix at a time. The single-prefix family is already grouped in
+arrival order. The unique family shares nothing. The oversized
+family has 1024 token prefixes in a 512 token cache.
+
+Results for seed 42, 10 scenarios per family, mean tokens per
+scenario:
+
+| Family | Kind | Requests | Computed naive | Computed planned | Cached naive | Cached planned | Written naive | Written planned | Evictions naive | Evictions planned | Cost naive | Cost planned |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| interleaved_groups | benefit | 12.20 | 7798 | 2576 | 0 | 5222 | 7798 | 1024 | 439.4 | 16.0 | 9748 | 3354 |
+| single_shared_prefix | legitimate | 10.40 | 1843 | 1843 | 4813 | 4813 | 1843 | 512 | 67.2 | 0.0 | 2785 | 2452 |
+| unique_prompts | no benefit | 9.20 | 3462 | 3462 | 0 | 0 | 3462 | 0 | 168.4 | 0.0 | 4328 | 3462 |
+| oversized_prefixes | limit | 8.60 | 9757 | 9757 | 0 | 0 | 9757 | 8806 | 577.8 | 518.4 | 12196 | 11958 |
+
+In the interleaved family, arrival order reuses nothing at all:
+each request evicts the other group's prefix before its next
+turn, so all 7798 mean prompt tokens are computed and written.
+Grouping same-prefix requests together reuses 5222 mean tokens
+and cuts computed tokens to 2576 and estimated cost from 9748 to
+3354 unit costs. Read the other rows just as plainly. When
+arrival order is already grouped, ordering gains nothing and
+computed tokens are identical; the only saving is not writing
+unique suffixes. When nothing is shared, no ordering can
+manufacture reuse, cached tokens stay at zero on both sides, and
+the planned side merely avoids writes nobody would read. When a
+prefix is larger than the whole cache, it evicts its own early
+blocks before it finishes, the next request finds the start of
+its prefix gone, and reuse stays at zero however the batch is
+ordered. Planning cannot fix a cache that cannot hold one
+prefix, and it cannot create sharing the prompts do not have.
+The scenarios are synthetic templates with seeded variation in
+request counts and suffix lengths, and the rates are unit costs
+chosen for readable arithmetic, so this measures the planning
+mechanics under the stated cache model, not a real server,
+tokenizer, or workload.
+
 ## Project layout
 
 ```
@@ -929,6 +1061,7 @@ agent_loop_runtime/
   guardrails.py   allowlist, retries, circuit breaker, rate
                   limiting, loop and no-progress detection
   fallbacks.py    graceful degradation fallback chains
+  prompt_cache.py prompt prefix cache planning and accounting
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -940,6 +1073,7 @@ agent_loop_runtime/
   rate_limit_eval.py       seeded rate limit eval
   deadline_eval.py         seeded deadline propagation eval
   fallback_eval.py         seeded fallback chain eval
+  prompt_cache_eval.py     seeded prefix cache planning eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -994,6 +1128,17 @@ tests/            unittest suite, no third-party packages
   failures, and spend real budget on every attempt, so a chain
   pointed at tools that share the primary's outage buys cost
   without success, as the both-down eval family shows.
+- Prefix cache planning is a stated model, not a measurement of
+  any server. Eviction is least recently used over whole blocks,
+  reuse must be a contiguous prefix, and block identity comes
+  from caller-supplied segment keys and offsets, so segment
+  boundaries that differ from the real tokenizer can undercount
+  reuse. Shared admission and cache-aware ordering both need the
+  batch up front and reorder only inside priority tiers; a
+  streaming caller gets the arrival-order, admit-all accounting
+  and should read planned numbers as an upper bound. Ordering is
+  greedy and quadratic in batch size in the worst case. Cost is
+  only as real as the rates the caller supplies.
 - Loop detection is lexical, not semantic. Cosmetic variation,
   reordering, jitter, and small additions to longer arguments are
   caught, but a genuine paraphrase, a synonym swap in a short

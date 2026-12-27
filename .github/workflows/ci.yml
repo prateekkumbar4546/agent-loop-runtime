@@ -38,3 +38,7 @@ jobs:
         run: python eval/run_fallback_eval.py --seed 42 --per-family 10
       - name: Run fallback example
         run: python examples/run_fallback_example.py
+      - name: Run prompt cache eval
+        run: python eval/run_prompt_cache_eval.py --seed 42 --per-family 10
+      - name: Run prompt cache example
+        run: python examples/run_prompt_cache_example.py
