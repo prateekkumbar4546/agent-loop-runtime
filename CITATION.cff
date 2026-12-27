@@ -3,6 +3,9 @@ message: "If you use this software, please cite it as below."
 title: "agent-loop-runtime: a plan, act, observe, reflect loop runtime with budgets, guardrails, trace replay, and checkpoint resume"
 type: software
 authors:
+  - family-names: Kumbar
+    given-names: Prateek Kumar
+    orcid: "https://orcid.org/0009-0004-3194-6672"
   - name: "agent-loop-runtime contributors"
 version: 0.10.0
 date-released: 2026-12-27
