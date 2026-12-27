@@ -30,3 +30,7 @@ jobs:
         run: python eval/run_rate_limit_eval.py --seed 42 --per-family 10
       - name: Run rate limit example
         run: python examples/run_rate_limit_example.py
+      - name: Run deadline eval
+        run: python eval/run_deadline_eval.py --seed 42 --per-family 10
+      - name: Run deadline example
+        run: python examples/run_deadline_example.py
