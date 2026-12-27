@@ -31,6 +31,15 @@ from .guardrails import (
     argument_similarity,
     canonicalize_arguments,
 )
+from .kv_capacity import (
+    AdmissionPlan,
+    AdmittedSequence,
+    DeviceBudget,
+    KVCachePlanner,
+    KVPrecision,
+    ModelShape,
+    SequenceRequest,
+)
 from .mock_model import DeterministicMockModel, ScriptedModel
 from .prompt_cache import (
     CacheCostModel,
@@ -54,7 +63,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "Action",
@@ -109,5 +118,12 @@ __all__ = [
     "canonicalize_arguments",
     "classify_exception",
     "replay_trace",
+    "AdmissionPlan",
+    "AdmittedSequence",
+    "DeviceBudget",
+    "KVCachePlanner",
+    "KVPrecision",
+    "ModelShape",
+    "SequenceRequest",
     "validate_value",
 ]

@@ -4,7 +4,8 @@ A small, dependency-free runtime for the plan, act, observe, reflect
 loop, with the controls that make a loop safe to run unattended:
 budgets with deadline propagation, graceful degradation fallback
 chains, prompt prefix cache planning with reuse and cost
-accounting, guardrails including per-tool circuit breakers and
+accounting, KV cache capacity and admission planning for
+inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -36,11 +37,11 @@ python3 examples/run_rate_limit_example.py
 python3 eval/run_deadline_eval.py
 python3 examples/run_deadline_example.py
 python3 eval/run_fallback_eval.py
-eval/run_prompt_cache_eval.py
 python3 examples/run_fallback_example.py
-examples/run_prompt_cache_example.py
 python3 eval/run_prompt_cache_eval.py
 python3 examples/run_prompt_cache_example.py
+python3 eval/run_kv_capacity_eval.py
+python3 examples/run_kv_capacity_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -640,6 +641,75 @@ JSON. A capacity that cannot hold one whole block, duplicate
 request ids, and negative or non-finite rates are rejected up
 front instead of producing a plan built on nonsense.
 
+## KV cache capacity and admission planning
+
+Prefix reuse decides how much prompt work can be skipped. Capacity
+decides how many sequences can decode at once before the key-value
+cache runs out of device memory and a server starts preempting
+sequences and recomputing their state. `KVCachePlanner` does that
+arithmetic before deployment. It is accounting, not serving: no
+model, no GPU, and no network, and nothing in it measures a real
+device. The caller supplies the model shape, the memory left after
+weights and a reserve, and any quality penalty they measured for a
+quantized cache.
+
+```python
+from agent_loop_runtime import (
+    DeviceBudget, KVCachePlanner, KVPrecision, ModelShape,
+    SequenceRequest,
+)
+
+planner = KVCachePlanner(
+    shape=ModelShape(layers=32, kv_heads=8, head_dim=128),
+    budget=DeviceBudget.from_gib(24, weights_gib=16, reserve_gib=2),
+    block_tokens=16,
+)
+fp16 = KVPrecision("fp16", bytes_per_element=2.0, quality_penalty=0.0)
+int8 = KVPrecision("int8", bytes_per_element=1.0, quality_penalty=0.3)
+requests = [
+    SequenceRequest(f"req-{i}", prompt_tokens=1024,
+                    max_output_tokens=1024,
+                    expected_output_tokens=256)
+    for i in range(40)
+]
+plan = planner.choose_precision(requests, [fp16, int8],
+                                max_quality_penalty=0.5)
+print(plan.precision, len(plan.admitted), plan.utilisation)
+```
+
+Bytes per token are 2 (keys and values) times layers times
+key-value heads times head dimension times bytes per element, so
+grouped-query attention, which stores fewer key-value heads than
+query heads, shrinks the cache by the group factor. A sliding
+window cap, per-block quantization overhead, and block rounding
+waste are all in the model and reported in the plan.
+
+Two mechanisms do the work. Reserve-for-decode admission admits a
+sequence only when prompt plus maximum output fits, rounded to
+whole blocks, so an admitted sequence can always finish and never
+needs preemption. The cost is stated in the plan as
+reserved-but-unused tokens when expected output is supplied,
+because a sequence that finishes early held space it never used.
+Precision choice under a quality budget picks the precision that
+admits the most requests without exceeding a caller-measured
+penalty budget, preferring the smaller penalty on ties. The
+penalty is a required input with no default: an unmeasured
+quantized cache cannot enter the comparison with an unstated cost,
+and a zero budget means full precision however much capacity
+quantization would add. Admission runs in priority tiers, then
+arrival order, deliberately not shortest-first, so long sequences
+are not starved by a count-maximising policy the caller never
+chose. A sequence larger than the whole cache is named oversized
+rather than deferred forever.
+
+The limits are plain. The model assumes one memory pool, the same
+cache shape at every layer, no prefix sharing between admitted
+sequences, and no fragmentation beyond block rounding and the
+caller's reserve. It says nothing about kernel time, prefill cost,
+or throughput. Read it as a comparison between configurations and
+a lower bound on memory pressure, and measure the quality penalty
+and the reserve on your own workload.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -1050,6 +1120,50 @@ chosen for readable arithmetic, so this measures the planning
 mechanics under the stated cache model, not a real server,
 tokenizer, or workload.
 
+## Evaluation: KV cache admission planning
+
+`eval/run_kv_capacity_eval.py` runs the same synthetic batch twice
+against a 4096 token cache (32 layers, 8 key-value heads, head
+dimension 128, so 131072 bytes per token at fp16). The naive side
+is continuous batching that admits whenever a prompt fits in free
+space, with no decode reservation; sequences grow one token per
+step and the youngest is preempted, losing its state, when resident
+tokens exceed capacity. The planned side is continuous batching
+with reserve-for-decode admission. The quantized family lets the
+planned side use an 8-bit cache at a scenario-stated quality
+penalty of 0.3 against a 0.5 budget, doubling token capacity. The
+penalty is an input, not a measurement.
+
+Results for seed 42, 10 scenarios per family, means per scenario:
+
+| Family | Kind | Requests | Completed naive | Completed planned | Preemptions naive | Recomputed naive | Steps naive | Steps planned | Unfinished naive | Unfinished planned |
+|---|---|---|---|---|---|---|---|---|---|---|
+| long_decode | benefit | 12.70 | 12.70 | 12.70 | 44.4 | 25156 | 2438 | 2931 | 0.00 | 0.00 |
+| short_output | legitimate | 12.10 | 12.10 | 12.10 | 0.2 | 103 | 77 | 75 | 0.00 | 0.00 |
+| oversized_sequence | limit | 9.60 | 0.00 | 5.30 | 31.6 | 129465 | 20000 | 192 | 9.60 | 4.30 |
+| quantized_capacity | trade | 16.50 | 16.50 | 16.50 | 47.6 | 26393 | 2327 | 1370 | 0.00 | 0.00 |
+
+Read the long_decode row whole. Both sides finish everything.
+Prompt-only admission preempts 44.4 times per scenario and
+recomputes 25156 tokens of discarded state, and still finishes in
+fewer decode steps, 2438 against 2931, because this model charges
+nothing for recomputing a prefill. Reservation buys zero wasted
+recompute and a completion guarantee for every admitted sequence,
+and pays for it in concurrency. Whether that trade wins depends on
+what prefill recompute and tail latency cost on a real server,
+which this eval does not measure. With short outputs the
+reservation is nearly free and step counts match. Oversized
+sequences defeat both sides: the planner names 4.30 per scenario
+oversized and finishes the rest, while the naive side admits one,
+grows into the wall, preempts it, and retries to the 20000 step
+cap having finished nothing, because the oversized sequence sits
+at the head of its queue. The quantized row shows the capacity
+side of the precision trade only: double the tokens, finish in
+1370 steps against 2327, at a quality price the scenario states
+and this eval cannot judge. Scenarios are synthetic templates with
+seeded variation, decode is one token per sequence per step with
+no prefill or kernel cost, and nothing ran on a GPU.
+
 ## Project layout
 
 ```
@@ -1062,6 +1176,7 @@ agent_loop_runtime/
                   limiting, loop and no-progress detection
   fallbacks.py    graceful degradation fallback chains
   prompt_cache.py prompt prefix cache planning and accounting
+  kv_capacity.py  KV cache capacity, admission, precision choice
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -1074,6 +1189,7 @@ agent_loop_runtime/
   deadline_eval.py         seeded deadline propagation eval
   fallback_eval.py         seeded fallback chain eval
   prompt_cache_eval.py     seeded prefix cache planning eval
+  kv_capacity_eval.py      seeded KV cache admission eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -1085,11 +1201,18 @@ eval/run_circuit_backoff_eval.py
 eval/run_rate_limit_eval.py
 eval/run_deadline_eval.py
 eval/run_fallback_eval.py
+eval/run_prompt_cache_eval.py
+eval/run_kv_capacity_eval.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- KV cache planning is arithmetic under a stated model, not a
+  serving measurement. It assumes one memory pool, uniform layer
+  shapes, and no prefix sharing between admitted sequences, and
+  it models neither prefill cost nor kernel time. Quality
+  penalties and memory reserves are caller inputs to measure.
 - The mock model is rule-based. A real model integration implements
   the same three methods and declares its own token and cost charges.
 - Schema support is a subset of JSON Schema by design. Patterns,

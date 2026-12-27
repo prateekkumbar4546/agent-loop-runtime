@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-loop-runtime"
-version = "0.8.0"
-description = "Plan, act, observe, reflect loop runtime with budgets, deadline propagation, fallback chains, prompt prefix cache planning, guardrails, trace replay, and checkpoint resume. Standard library only."
+version = "0.9.0"
+description = "Plan, act, observe, reflect loop runtime with budgets, deadline propagation, fallback chains, prompt prefix cache planning, KV cache capacity and admission planning, guardrails, trace replay, and checkpoint resume. Standard library only."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-keywords = ["agent-loop", "guardrails", "circuit-breaker", "rate-limiting", "deadline-propagation", "fallback-chain", "graceful-degradation", "prompt-cache", "prefix-cache", "kv-cache", "inference-cost", "budgets", "trace-replay", "checkpointing", "evaluation"]
+keywords = ["agent-loop", "guardrails", "circuit-breaker", "rate-limiting", "deadline-propagation", "fallback-chain", "graceful-degradation", "prompt-cache", "prefix-cache", "kv-cache", "gpu-memory", "continuous-batching", "quantization", "inference-cost", "budgets", "trace-replay", "checkpointing", "evaluation"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",

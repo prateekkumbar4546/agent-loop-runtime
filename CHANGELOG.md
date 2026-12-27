@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.9.0 - 2026-12-27
+
+KV cache capacity and admission planning. Prefix reuse was
+measurable before sending requests, but capacity was not: how many
+sequences can decode together before the key-value cache exhausts
+device memory, what a quantized cache buys in concurrency, and
+what admission policy avoids preemption were all discovered under
+load.
+
+- New `KVCachePlanner` in `kv_capacity.py`, pure Python accounting
+  with no model, GPU, or network. `ModelShape` sizes the cache
+  from layers, key-value heads (so grouped-query attention counts
+  correctly), and head dimension. `DeviceBudget` splits device
+  memory into weights, caller reserve, and cache.
+  `KVPrecision` carries bytes per element, per-block overhead, and
+  a required caller-measured quality penalty with no default, so a
+  quantized option cannot enter a comparison with an unstated cost.
+- Reserve-for-decode admission: a sequence is admitted only when
+  prompt plus maximum output, rounded to whole allocation blocks,
+  fits the remaining capacity, so admitted sequences always finish
+  without preemption. Plans report admitted, deferred, and
+  oversized sequences by name, block rounding waste, utilisation,
+  and reserved-but-unused tokens against expected output. Priority
+  tiers, then arrival order; deliberately not shortest-first.
+  Sliding window caps are supported as an architecture property.
+- Precision choice under a quality budget: `choose_precision`
+  excludes precisions over the penalty budget before counting,
+  then picks the plan admitting the most requests, preferring the
+  smaller penalty on ties, and raises when nothing fits the
+  budget instead of silently exceeding it.
+- New example, `examples/run_kv_capacity_example.py`, and seeded
+  eval, `eval/run_kv_capacity_eval.py` (seed 42, 10 scenarios per
+  family, 4096 token fp16 cache): with long outputs, prompt-only
+  admission preempted 44.4 times per scenario and recomputed
+  25156 tokens, yet finished in fewer decode steps (2438 against
+  2931) because the model charges nothing for prefill recompute.
+  Reservation bought zero recompute and a completion guarantee at
+  a concurrency cost, stated as a trade, not a free win. Short
+  outputs made reservation nearly free. Oversized sequences
+  finished nothing on the naive side (retry to the step cap) while
+  the planner named them and finished the rest. An 8-bit cache at
+  a scenario-stated penalty doubled capacity and cut steps from
+  2327 to 1370; the eval judges capacity only, not the penalty.
+  Nothing ran on a GPU, and the module says so.
+- 267 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.8.0 - 2026-12-27
 
 Prompt prefix cache planning. Whether a model server reuses the
