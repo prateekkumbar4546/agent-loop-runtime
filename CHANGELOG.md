@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.10.0 - 2026-12-27
+
+Speculative decoding acceptance contracts. Capacity and prefix
+reuse were measurable before deployment, but draft and target
+pairing was not: whether a draft model speeds decoding up or
+slows it down depends on acceptance rate, draft cost, and
+verification cost, and the slowdown case is usually discovered
+after rollout.
+
+- New `SpeculativePlanner`, `AcceptanceContract`, and
+  `AdaptiveDraftLength` in `speculative.py`, pure Python
+  accounting with no model, GPU, or network. Expected tokens per
+  round follow the standard closed form, expected cost is draft
+  length times draft cost ratio plus verification cost ratio in
+  plain-token units, and the acceptance rate is a required input
+  with no default. Verification cost defaults to one plain token
+  and is explicit, because the approximation breaks in compute
+  bound batches.
+- Break-even acceptance solves where expected speedup crosses
+  one and returns `None` when no acceptance rate can win.
+  Draft length choice scores a range, prefers shorter on ties,
+  and reports whether the best length beats plain decoding at
+  all. Acceptance contracts score recorded round traces against
+  caller bounds on acceptance, realised speedup, and wasted
+  draft fraction, naming every failed clause.
+- Acceptance estimation uses the maximum likelihood per-token
+  rate, total accepted over total accepted plus rounds ending
+  in rejection. Accepted over drafted understates the rate
+  because a rejection truncates the round, and gating on the
+  plain share punishes the long cheap drafts that win. The
+  wasted fraction keeps the plain share, and the two clauses
+  can pull against each other, which the eval shows.
+- The adaptive controller sets draft length from a sliding
+  window estimate and returns zero, meaning decode plainly,
+  when no length beats plain decoding. A frozen window cannot
+  notice recovery, so the eval probes periodically and charges
+  the probes.
+- New example, `examples/run_speculative_example.py`, and seeded
+  eval, `eval/run_speculative_eval.py` (seed 42, 10 scenarios
+  per family, 2048 tokens per scenario): high acceptance won
+  2.440 times over at fixed draft length five. Low acceptance
+  was the harm case, 0.675 times plain speed at fixed length,
+  with the adaptive controller capping the loss at 1.007 rather
+  than manufacturing a gain, and the contract failing both.
+  Acceptance dropping halfway left fixed length at 1.235 and
+  adaptive at 1.520. An expensive draft lost at fixed length,
+  0.838, and won at the optimal short length, 1.101. A
+  verification cost of 2.5 cut the high acceptance win to
+  1.217, and the adaptive long drafts passed the contract in
+  only half the scenarios because the wasted-fraction clause
+  objects to what the speedup clause rewards. Nothing ran on a
+  GPU, and the module says so.
+- 301 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.9.0 - 2026-12-27
 
 KV cache capacity and admission planning. Prefix reuse was

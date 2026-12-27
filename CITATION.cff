@@ -4,7 +4,7 @@ title: "agent-loop-runtime: a plan, act, observe, reflect loop runtime with budg
 type: software
 authors:
   - name: "agent-loop-runtime contributors"
-version: 0.9.0
+version: 0.10.0
 date-released: 2026-12-27
 license: MIT
 keywords:
@@ -16,6 +16,7 @@ keywords:
   - graceful degradation
   - prompt cache
   - kv cache
+  - speculative decoding
   - inference serving
   - prefix cache
   - budgets
@@ -28,7 +29,8 @@ abstract: >-
   token, cost, and time budgets with deadline propagation,
   graceful degradation fallback chains, prompt prefix cache
   planning with reuse and cost accounting, KV cache capacity
-  and admission planning, allowlist,
+  and admission planning, speculative decoding acceptance
+  contracts, allowlist,
   retry, circuit-breaker, rate-limit, loop-detection, and no-progress
   guardrails, a failure taxonomy, trace recording with replay, and
   checkpoint and resume. Deterministic mock examples and a

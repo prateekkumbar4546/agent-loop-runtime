@@ -49,6 +49,15 @@ from .prompt_cache import (
     PrefixCachePlanner,
     PromptSegment,
 )
+from .speculative import (
+    AcceptanceContract,
+    AdaptiveDraftLength,
+    ContractReport,
+    DraftLengthChoice,
+    RoundRecord,
+    SpeculativeConfig,
+    SpeculativePlanner,
+)
 from .runtime import (
     Action,
     AgentLoop,
@@ -63,7 +72,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 __all__ = [
     "Action",
@@ -126,4 +135,11 @@ __all__ = [
     "ModelShape",
     "SequenceRequest",
     "validate_value",
+    "AcceptanceContract",
+    "AdaptiveDraftLength",
+    "ContractReport",
+    "DraftLengthChoice",
+    "RoundRecord",
+    "SpeculativeConfig",
+    "SpeculativePlanner",
 ]

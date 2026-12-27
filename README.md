@@ -4,8 +4,9 @@ A small, dependency-free runtime for the plan, act, observe, reflect
 loop, with the controls that make a loop safe to run unattended:
 budgets with deadline propagation, graceful degradation fallback
 chains, prompt prefix cache planning with reuse and cost
-accounting, KV cache capacity and admission planning for
-inference serving, guardrails including per-tool circuit breakers and
+accounting, KV cache capacity and admission planning and
+speculative decoding acceptance contracts for inference
+serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -42,6 +43,8 @@ python3 eval/run_prompt_cache_eval.py
 python3 examples/run_prompt_cache_example.py
 python3 eval/run_kv_capacity_eval.py
 python3 examples/run_kv_capacity_example.py
+python3 eval/run_speculative_eval.py
+python3 examples/run_speculative_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -710,6 +713,90 @@ or throughput. Read it as a comparison between configurations and
 a lower bound on memory pressure, and measure the quality penalty
 and the reserve on your own workload.
 
+## Speculative decoding acceptance contracts
+
+Speculative decoding pairs a cheap draft model with the target
+model. The draft proposes a run of tokens, the target verifies
+them in one parallel pass, the longest accepted prefix is kept,
+and one bonus token comes from the target at the first
+disagreement. When the draft usually agrees, several tokens land
+per target pass. When it does not, the draft work is thrown away
+and decoding runs slower than plain target decoding. Which side
+of that line a deployment sits on depends on the per-token
+acceptance rate, the draft cost relative to one target token,
+and the cost of one verification pass. `SpeculativePlanner` and
+`AcceptanceContract` do that arithmetic before deployment. It is
+accounting, not serving: no model, no GPU, and no network, and
+the acceptance rate is a required caller input with no default,
+because a guessed rate is how a slowdown ships dressed as an
+optimisation.
+
+```python
+from agent_loop_runtime import (
+    AcceptanceContract, RoundRecord, SpeculativeConfig,
+    SpeculativePlanner,
+)
+
+config = SpeculativeConfig(
+    draft_length=5, acceptance_rate=0.80, draft_cost_ratio=0.10)
+print(SpeculativePlanner.expected_speedup(config))       # 2.46
+print(SpeculativePlanner.break_even_acceptance(5, 0.20)) # 0.509
+choice = SpeculativePlanner.choose_draft_length(0.70, 0.50)
+print(choice.draft_length, choice.beats_plain_decoding)  # 1 True
+
+contract = AcceptanceContract(
+    min_acceptance_rate=0.5, min_speedup=1.05,
+    max_wasted_draft_fraction=0.6, draft_cost_ratio=0.20)
+report = contract.check([RoundRecord(5, 1), RoundRecord(5, 0)])
+print(report.passed, report.failures)
+```
+
+Expected tokens per round are `(1 - alpha ** (gamma + 1)) /
+(1 - alpha)` for acceptance rate `alpha` and draft length
+`gamma`, counting the accepted prefix plus the bonus token.
+Expected cost per round is `gamma * draft_cost_ratio +
+verify_cost_ratio` in plain-token units. Verification defaults
+to one plain token, the usual memory-bound approximation, and is
+an explicit input because it stops holding once a batch is
+compute bound. Three mechanisms use the arithmetic.
+Break-even analysis solves for the acceptance rate where
+expected speedup crosses one, and returns `None` when no rate
+can win, which happens when even a perfect draft costs more
+than the tokens it returns. Draft length choice scores every
+length in a range, prefers the shorter draft on ties, and
+reports whether the best length beats plain decoding at all, so
+do not speculate is a first-class answer. Acceptance contracts
+score a recorded trace of rounds against caller bounds on
+acceptance, realised speedup, and wasted draft fraction, naming
+every failed clause with its measured value, which is the
+guardrail that catches acceptance drifting after a model,
+prompt mix, or temperature change.
+
+One estimator detail matters. Accepted divided by drafted
+understates the per-token acceptance rate, because a rejection
+truncates the round and the untested tail never had the chance
+to agree. The contract and the adaptive controller therefore
+use the maximum likelihood estimate, total accepted over total
+accepted plus rounds ending in rejection. The wasted fraction
+keeps the plain share, since thrown-away work is what it
+measures, and the two clauses can pull against each other: a
+long cheap draft can pass acceptance and speedup while wasting
+most of what it drafts. `AdaptiveDraftLength` keeps a sliding
+window of recent rounds and sets the next draft length to the
+optimum for the window estimate, returning zero, meaning decode
+plainly, when no length beats plain decoding. A caller that
+stops drafting entirely freezes the window, so serving code
+that wants recovery detection should probe occasionally, as the
+eval below does.
+
+The limits are plain. Per-token acceptance is modelled as
+independent, while real acceptance is correlated within a round
+and varies by position, domain, and temperature. Cost ratios
+shift with batch size and hardware, and neither memory
+bandwidth nor scheduling is modelled. Read the numbers as a
+comparison between configurations under one stated model and as
+a deployment gate, not as a latency prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -1164,6 +1251,56 @@ and this eval cannot judge. Scenarios are synthetic templates with
 seeded variation, decode is one token per sequence per step with
 no prefill or kernel cost, and nothing ran on a GPU.
 
+## Evaluation: speculative decoding acceptance contracts
+
+`eval/run_speculative_eval.py` decodes 2048 tokens per scenario
+three ways under one stated cost model: plain target decoding, a
+fixed draft length of five, and the adaptive controller, which
+decodes plainly when its window says speculation cannot win and
+probes with a two-token draft every sixteen plain tokens so a
+frozen window cannot hide a recovery. Round cost is
+`gamma * draft_cost_ratio + verify_cost_ratio` in plain-token
+units, so speedup below 1.000 is slower than not speculating.
+The contract bounds are acceptance at least 0.5, realised
+speedup at least 1.05, and wasted draft fraction at most 0.6.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Kind | Acceptance | Draft cost | Verify cost | Predicted fixed | Fixed speedup | Adaptive speedup | Adaptive gamma | Contract pass fixed | Contract pass adaptive |
+|---|---|---|---|---|---|---|---|---|---|---|
+| high_acceptance | benefit | 0.80 | 0.10 | 1.00 | 2.460 | 2.440 | 2.417 | 5.66 | 1.00 | 1.00 |
+| low_acceptance | harm | 0.25 | 0.20 | 1.00 | 0.667 | 0.675 | 1.007 | 0.28 | 0.00 | 0.00 |
+| shifting_acceptance | adaptation | 0.85 to 0.30 | 0.15 | 1.00 | 2.373 | 1.235 | 1.520 | 2.12 | 0.00 | 1.00 |
+| expensive_draft | length choice | 0.70 | 0.50 | 1.00 | 0.840 | 0.838 | 1.101 | 0.93 | 0.00 | 1.00 |
+| verify_bound | limit | 0.80 | 0.10 | 2.50 | 1.230 | 1.217 | 1.250 | 6.01 | 1.00 | 0.50 |
+
+Read the harm row first. At acceptance 0.25 with a draft costing
+a fifth of the target, drafting five tokens runs at 0.675 times
+plain speed, a third slower for the privilege of speculating,
+and the contract fails it in every scenario. The adaptive
+controller backs off to plain decoding plus probes and lands at
+1.007, near parity rather than a win, and its contract still
+fails because the probe rounds themselves are weak. That is the
+honest shape of the guardrail: it caps the loss, it does not
+manufacture a gain. When acceptance drops halfway through a run
+the fixed length keeps paying for a draft that stopped agreeing
+and finishes at 1.235, while the controller shortens, then
+stops, and finishes at 1.520. With an expensive draft the fixed
+length loses outright at 0.838 while the optimal short draft
+wins at 1.101, so length choice, not speculation itself, was
+the error. The verify-bound row is the limit: at a verification
+cost of 2.5 plain tokens the same pairing that wins 2.440 times
+over wins only 1.217, and the adaptive controller, reaching for
+longer drafts to amortise verification, passes the contract in
+only half the scenarios because the wasted-fraction clause
+objects to the long drafts that the speedup clause rewards.
+Predicted and realised fixed speedups track within a few
+percent in every family except the shifting one, where the
+prediction prices only the starting acceptance. Acceptance and
+cost ratios are scenario inputs with seeded jitter, per-token
+acceptance is independent by construction, and nothing ran on a
+GPU.
+
 ## Project layout
 
 ```
@@ -1177,6 +1314,9 @@ agent_loop_runtime/
   fallbacks.py    graceful degradation fallback chains
   prompt_cache.py prompt prefix cache planning and accounting
   kv_capacity.py  KV cache capacity, admission, precision choice
+  speculative.py  speculative decoding acceptance contracts,
+                  break-even and draft length choice, adaptive
+                  draft length controller
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -1190,6 +1330,7 @@ agent_loop_runtime/
   fallback_eval.py         seeded fallback chain eval
   prompt_cache_eval.py     seeded prefix cache planning eval
   kv_capacity_eval.py      seeded KV cache admission eval
+  speculative_eval.py      seeded speculative decoding eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -1203,11 +1344,22 @@ eval/run_deadline_eval.py
 eval/run_fallback_eval.py
 eval/run_prompt_cache_eval.py
 eval/run_kv_capacity_eval.py
+examples/run_kv_capacity_example.py
+eval/run_speculative_eval.py
+examples/run_speculative_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Speculative decoding contracts are arithmetic under a stated
+  model, not a serving measurement. Per-token acceptance is
+  modelled as independent, cost ratios are caller measurements
+  that shift with batch size and hardware, and neither memory
+  bandwidth nor scheduling is modelled. The adaptive controller
+  estimates acceptance from a sliding window, so it lags a sudden
+  shift by up to the window size, and a caller that stops
+  drafting entirely freezes the window unless it probes.
 - KV cache planning is arithmetic under a stated model, not a
   serving measurement. It assumes one memory pool, uniform layer
   shapes, and no prefix sharing between admitted sequences, and
