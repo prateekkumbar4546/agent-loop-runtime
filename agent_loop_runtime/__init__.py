@@ -1,6 +1,16 @@
 """Agent loop runtime: plan, act, observe, reflect, with guardrails."""
 
 from .budgets import Budget, BudgetTracker, DeadlinePolicy, DeadlineSlice, Usage
+from .chunked_prefill import (
+    ChunkedPrefillPlanner,
+    LatencyContract,
+    LatencyReport,
+    SchedulePlan,
+    ScheduledRequest,
+    ServeRequest,
+    StepCostModel,
+    TokenBudgetChoice,
+)
 from .errors import (
     FailureKind,
     FailureRecord,
@@ -72,7 +82,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "Action",
@@ -142,4 +152,12 @@ __all__ = [
     "RoundRecord",
     "SpeculativeConfig",
     "SpeculativePlanner",
+    "ChunkedPrefillPlanner",
+    "LatencyContract",
+    "LatencyReport",
+    "SchedulePlan",
+    "ScheduledRequest",
+    "ServeRequest",
+    "StepCostModel",
+    "TokenBudgetChoice",
 ]

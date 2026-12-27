@@ -7,7 +7,7 @@ authors:
     given-names: Prateek Kumar
     orcid: "https://orcid.org/0009-0004-3194-6672"
   - name: "agent-loop-runtime contributors"
-version: 0.10.0
+version: 0.11.0
 date-released: 2026-12-27
 license: MIT
 keywords:
@@ -20,6 +20,8 @@ keywords:
   - prompt cache
   - kv cache
   - speculative decoding
+  - chunked prefill
+  - time to first token
   - inference serving
   - prefix cache
   - budgets
@@ -33,7 +35,8 @@ abstract: >-
   graceful degradation fallback chains, prompt prefix cache
   planning with reuse and cost accounting, KV cache capacity
   and admission planning, speculative decoding acceptance
-  contracts, allowlist,
+  contracts, chunked prefill scheduling and latency contracts,
+  allowlist,
   retry, circuit-breaker, rate-limit, loop-detection, and no-progress
   guardrails, a failure taxonomy, trace recording with replay, and
   checkpoint and resume. Deterministic mock examples and a

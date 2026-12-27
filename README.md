@@ -4,8 +4,9 @@ A small, dependency-free runtime for the plan, act, observe, reflect
 loop, with the controls that make a loop safe to run unattended:
 budgets with deadline propagation, graceful degradation fallback
 chains, prompt prefix cache planning with reuse and cost
-accounting, KV cache capacity and admission planning and
-speculative decoding acceptance contracts for inference
+accounting, KV cache capacity and admission planning,
+speculative decoding acceptance contracts, and chunked
+prefill scheduling with latency contracts for inference
 serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -45,6 +46,8 @@ python3 eval/run_kv_capacity_eval.py
 python3 examples/run_kv_capacity_example.py
 python3 eval/run_speculative_eval.py
 python3 examples/run_speculative_example.py
+python3 eval/run_chunked_prefill_eval.py
+python3 examples/run_chunked_prefill_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -797,6 +800,119 @@ bandwidth nor scheduling is modelled. Read the numbers as a
 comparison between configurations under one stated model and as
 a deployment gate, not as a latency prediction.
 
+## Chunked prefill scheduling and latency contracts
+
+A serving step does two kinds of work with opposite shapes.
+Prefill processes a whole prompt at once and is compute heavy.
+Decode advances every running sequence by one token and is
+latency sensitive: a user watching a stream feels the gap
+between tokens, not the average throughput. Put one long prompt
+into a step beside running decodes and that step runs long, so
+every streaming sequence stalls for the length of the prefill.
+Chunked prefill caps the tokens in one step, reserves room for
+the decode tokens first, and spends what is left of the budget
+on a slice of the next prompt. The stall shrinks, the long
+prompt takes more steps to land, and each extra chunk pays
+whatever fixed cost a step carries. `ChunkedPrefillPlanner`
+prices that trade before deployment. It is arithmetic, not
+serving: no model, no GPU, and no network, and the step costs
+are required caller inputs with no defaults, because a guessed
+rate is how a stall ships dressed as a schedule.
+
+```python
+from agent_loop_runtime import (
+    ChunkedPrefillPlanner, LatencyContract, ServeRequest,
+    StepCostModel,
+)
+
+planner = ChunkedPrefillPlanner(
+    StepCostModel(prefill_seconds_per_token=0.00002,
+                  decode_seconds_per_sequence=0.0005,
+                  chunk_overhead_seconds=0.001),
+    max_running_sequences=16)
+requests = [ServeRequest(f"decode-{i}", 0.0, 256, 128)
+            for i in range(8)] + [
+    ServeRequest(f"long-{i}", 0.05 * i, 8192, 64)
+    for i in range(4)]
+contract = LatencyContract(max_time_to_first_token_seconds=1.0,
+                           max_inter_token_seconds=0.02)
+unchunked = planner.plan(requests, policy="unchunked")
+chunked = planner.plan(requests, policy="chunked",
+                       token_budget_per_step=512)
+print(round(unchunked.max_inter_token_seconds, 4))  # 0.1703
+print(round(chunked.max_inter_token_seconds, 4))    # 0.0165
+print(contract.check(unchunked).passed,
+      contract.check(chunked).passed)               # False True
+choice = planner.choose_token_budget(
+    requests, [64, 128, 256, 512, 1024, 2048],
+    contract=contract)
+print(choice.token_budget_per_step)                 # 512
+```
+
+One step costs the step overhead, plus prefill tokens times
+the per-token prefill rate, plus decoding sequences times the
+per-sequence decode rate, plus the chunk overhead when the
+step carries any prefill. Decode cost is linear in batch size,
+a caller approximation to measure at the batch being planned,
+since real decode steps are closer to flat while memory bound
+and rise once compute bound. Tokens land at the end of the
+step that produced them, and completing prefill emits the
+first output token. At most `max_running_sequences` sequences
+occupy the server at once, counting a part-prefilled sequence
+whose key-value state already exists, which is where a
+capacity limit enters: size the cap from KV cache planning,
+then ask here what schedule it produces. Waiting requests
+start prefill in priority order, larger priority first, then
+arrival, then id, and a started prefill is never preempted by
+a later arrival, however urgent. One prompt prefills at a
+time.
+
+Two policies share that admission rule. `chunked` decodes
+every running sequence in every step, counts those decode
+tokens against the token budget, and spends the remainder on
+the next chunk of the waiting prompt. When the decode batch
+alone fills the budget, no prefill progress happens that step,
+and the plan counts those starved steps rather than hiding
+them, because a budget below the decode batch size is exactly
+the configuration error worth catching before rollout.
+`unchunked` decodes every running sequence and prefills one
+whole waiting prompt beside them with no budget at all: time
+to first token as good as it gets, inter-token gap as bad as
+it gets. That is the honest baseline, a hybrid batch without
+a cap, not a strawman that idles the decoders. Plans report
+per-request time to first token, largest and mean inter-token
+gap, completion time, and chunk count, plus batch makespan,
+throughput, idle time, starved steps, and the longest single
+step, with JSON via `to_dict()`.
+
+`LatencyContract` states caller bounds on time to first
+token, inter-token gap, and throughput, and names every
+request that broke a bound with the measured value beside it.
+A contract with no bounds is rejected, because a gate that
+cannot fail is decoration, and the report counts how many
+requests actually carried a gap, so a pass over single-token
+replies is visible as a pass over zero samples.
+`choose_token_budget` plans candidate budgets, keeps the ones
+whose plan passes the contract, and picks the fastest
+makespan among them, preferring the smaller budget on ties
+because it leaves more headroom against a longer prompt than
+the plan assumed. When no candidate passes it returns no
+budget at all with every candidate scored, so no budget meets
+this contract is a first-class answer instead of the least
+bad violation shipped quietly. In the example above 512 is
+the only candidate that passes: smaller budgets break time
+to first token, larger ones break the gap.
+
+The limits are plain. Costs are linear and caller measured;
+attention cost grows with context length, prefix cache hits
+shorten effective prompts, and speculative decoding changes
+tokens per step, none of which is modelled here. Arrivals are
+a fixed list, so sustained overload is out of scope: if work
+arrives faster than it drains, every policy here eventually
+misses every bound. Read the numbers as a comparison between
+budgets under one stated model and as a deployment gate, not
+as a latency prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -1301,6 +1417,53 @@ cost ratios are scenario inputs with seeded jitter, per-token
 acceptance is independent by construction, and nothing ran on a
 GPU.
 
+## Evaluation: chunked prefill scheduling
+
+`eval/run_chunked_prefill_eval.py` schedules each seeded
+workload two ways under one stated cost model, 20 microseconds
+per prefill token, 0.5 milliseconds per decoding sequence per
+step, and 1 millisecond of overhead on every step that
+carries prefill. The contract bounds time to first token at
+1.0 seconds and the largest inter-token gap at 0.02 seconds,
+so a policy can fail by starving the newcomer, by stalling
+the stream, or both.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Kind | Budget | Max gap unchunked | Max gap chunked | Max TTFT unchunked | Max TTFT chunked | Makespan unchunked | Makespan chunked | Pass unchunked | Pass chunked | Starved steps |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| long_prompt_burst | benefit | 512 | 0.1771 | 0.0165 | 0.580 | 0.940 | 1.338 | 1.401 | 0.00 | 0.90 | 0.0 |
+| short_prompts | no benefit | 512 | 0.0078 | 0.0078 | 0.011 | 0.011 | 0.420 | 0.420 | 1.00 | 1.00 | 0.0 |
+| tiny_budget | harm | 64 | 0.1806 | 0.0061 | 0.590 | 1.719 | 1.346 | 1.908 | 0.00 | 0.00 | 0.0 |
+| decode_saturated | starvation | 32 | 0.1032 | 0.0165 | 0.443 | 3.829 | 4.139 | 4.390 | 0.00 | 0.00 | 110.4 |
+| budget_choice | choice | chosen 512 | 0.1795 | 0.0165 | 0.589 | 0.956 | 1.344 | 1.408 | 0.00 | 1.00 | 0.0 |
+
+Read the harm and starvation rows first. At a 64-token budget
+the gap shrinks to 0.0061 seconds and nothing else improves:
+each long prompt lands in well over a hundred chunks, every
+chunk pays the overhead, worst time to first token reaches
+1.719 seconds against a 1.0 bound, and makespan grows from
+1.346 to 1.908 seconds. Smaller is not safer; it is a
+different failure. When forty sequences decode against a
+32-token budget, the decode batch alone fills the budget and
+the waiting prompt makes no progress for 110.4 steps on
+average, landing at 3.829 seconds while the gap stays a
+healthy 0.0165, which is the trap the two-clause contract
+exists for. The benefit row is the honest trade: chunking at
+512 cuts the worst gap from 0.1771 to 0.0165 seconds and
+passes the contract in 0.90 of scenarios where unchunked
+passes in none, at a cost of 0.940 against 0.580 seconds
+worst time to first token and 1.401 against 1.338 makespan.
+Where every prompt already fits the budget beside the decode
+batch, chunking changes nothing at all, identical gaps and
+makespans, and a mechanism claiming a win there would be
+measuring noise. Scored over budgets from 64 to 2048, the
+choice mechanism found a passing budget in every scenario
+and picked 512 every time, the middle of the range, because
+small budgets fail time to first token and large ones fail
+the gap. Costs are scenario inputs with seeded jitter,
+arrivals are fixed templates, and nothing ran on a GPU.
+
 ## Project layout
 
 ```
@@ -1317,6 +1480,9 @@ agent_loop_runtime/
   speculative.py  speculative decoding acceptance contracts,
                   break-even and draft length choice, adaptive
                   draft length controller
+  chunked_prefill.py
+                  chunked prefill scheduling, latency
+                  contracts, token budget choice
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -1331,6 +1497,7 @@ agent_loop_runtime/
   prompt_cache_eval.py     seeded prefix cache planning eval
   kv_capacity_eval.py      seeded KV cache admission eval
   speculative_eval.py      seeded speculative decoding eval
+  chunked_prefill_eval.py  seeded chunked prefill eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -1347,11 +1514,20 @@ eval/run_kv_capacity_eval.py
 examples/run_kv_capacity_example.py
 eval/run_speculative_eval.py
 examples/run_speculative_example.py
+eval/run_chunked_prefill_eval.py
+examples/run_chunked_prefill_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Chunked prefill scheduling is arithmetic under a stated
+  linear cost model, not a serving measurement. Attention
+  cost growth with context, prefix cache hits, and
+  speculative tokens per step are not modelled, arrivals are
+  a fixed list rather than a queue under sustained load, and
+  the per-sequence decode rate should be measured at the
+  batch size being planned.
 - Speculative decoding contracts are arithmetic under a stated
   model, not a serving measurement. Per-token acceptance is
   modelled as independent, cost ratios are caller measurements

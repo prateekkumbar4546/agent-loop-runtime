@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.11.0 - 2026-12-27
+
+Chunked prefill scheduling and latency contracts. Prefix
+reuse, cache capacity, and draft acceptance were measurable
+before deployment, but step scheduling was not: one long
+prompt placed beside running decodes stalls every stream for
+the length of its prefill, and the token budget that prevents
+the stall can just as easily starve the newcomer or bury it
+in chunk overhead. Which failure a given budget produces was
+discovered under load.
+
+- New `ChunkedPrefillPlanner`, `ServeRequest`,
+  `StepCostModel`, and `LatencyContract` in
+  `chunked_prefill.py`, pure Python accounting with no model,
+  GPU, or network. Step cost is explicit and linear: step
+  overhead, plus prefill tokens at a required caller rate,
+  plus decoding sequences at a required caller rate measured
+  at the batch being planned, plus a per-chunk overhead on
+  steps that carry prefill. Tokens land at the end of their
+  step and completing prefill emits the first output token.
+- Two policies under one admission rule. At most
+  `max_running_sequences` occupy the server counting a
+  part-prefilled sequence, waiting requests start in priority
+  order, and a started prefill is never preempted by a later
+  arrival. Chunked reserves decode tokens against the token
+  budget first and spends the remainder on the next prompt
+  slice. Unchunked prefills one whole prompt beside the
+  decodes with no budget, the honest hybrid-batch baseline.
+  Plans report per-request time to first token, largest and
+  mean inter-token gap, chunk count, and completion, plus
+  makespan, throughput, idle time, longest step, and starved
+  steps, the steps where the decode batch alone filled the
+  budget and a waiting prompt made no progress.
+- Latency contracts state bounds on time to first token,
+  inter-token gap, and throughput, name every request that
+  broke a bound, and reject an empty contract. The report
+  counts gap samples, so a pass over single-token replies is
+  visible as a pass over zero samples. Token budget choice
+  scores candidates, keeps those passing the contract, picks
+  the fastest makespan preferring the smaller budget on ties,
+  and returns no budget at all when none pass, with every
+  candidate scored.
+- New example, `examples/run_chunked_prefill_example.py`, and
+  seeded eval, `eval/run_chunked_prefill_eval.py` (seed 42,
+  10 scenarios per family, contract time to first token at
+  most 1.0s and gap at most 0.02s): four long prompts
+  arriving beside eight decodes stalled streams at a 0.1771s
+  worst gap unchunked, and a 512-token budget cut it to
+  0.0165s, passing in 0.90 of scenarios against 0.00, at
+  0.940s against 0.580s worst time to first token and 1.401s
+  against 1.338s makespan. Short prompts that already fit
+  the budget were identical under both policies. A 64-token
+  budget was the harm case, gap 0.0061s but worst time to
+  first token 1.719s and makespan 1.908s, passing nowhere.
+  Forty decodes against a 32-token budget starved the
+  waiting prompt for 110.4 steps on average and landed it at
+  3.829s while the gap stayed healthy. Budget choice over
+  64 to 2048 found a passing budget in every scenario and
+  picked 512 every time. Nothing ran on a GPU, and the
+  module says so.
+- 335 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.10.0 - 2026-12-27
 
 Speculative decoding acceptance contracts. Capacity and prefix
