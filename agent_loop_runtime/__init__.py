@@ -8,6 +8,7 @@ from .errors import (
     BudgetExceededError,
     CheckpointError,
     CircuitOpenError,
+    RateLimitError,
     ToolNotAllowedError,
     ToolNotFoundError,
     ToolValidationError,
@@ -17,6 +18,7 @@ from .guardrails import (
     GuardrailConfig,
     GuardrailState,
     Guardrails,
+    ToolRateLimit,
     argument_similarity,
     canonicalize_arguments,
 )
@@ -35,7 +37,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "Action",
@@ -58,11 +60,13 @@ __all__ = [
     "Plan",
     "Reflection",
     "ReplayReport",
+    "RateLimitError",
     "RunResult",
     "ScriptedModel",
     "StopReason",
     "ToolNotAllowedError",
     "ToolNotFoundError",
+    "ToolRateLimit",
     "ToolRegistry",
     "ToolSpec",
     "ToolValidationError",

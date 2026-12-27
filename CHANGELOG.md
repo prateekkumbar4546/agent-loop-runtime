@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.5.0 - 2026-12-26
+
+Per-tool rate limiting. A healthy tool with a downstream quota or
+a per-call price could be burst by the model until the step budget
+ran out; the circuit breaker only reacts after failures.
+
+- New opt-in token bucket per tool:
+  `GuardrailConfig(tool_rate_limits={"search": ToolRateLimit(1.0, 3)})`
+  allows a burst of 3 calls, then one call per second. Dict and
+  (rate, burst) pair values are accepted and normalised. A tool
+  with no entry is unlimited and the default empty dict leaves
+  existing runs unchanged. Refill is proportional to elapsed time
+  and capped at the burst, so idle time banks at most one burst.
+- A call that finds the bucket empty is denied before execution
+  with a recoverable `rate_limited` observation naming the
+  retry-after interval: the handler does not run, no tool tokens
+  or cost are charged, and other tools are unaffected. The
+  runtime never sleeps; the model can pivot or retry after the
+  interval. Denied calls spend nothing and are not recorded as
+  actions. The check runs after the allowlist, circuit, retry,
+  and loop checks, so calls those deny spend no token, while a
+  call that passes every guardrail spends one even if validation
+  or the handler then fails.
+- Time comes from an injectable clock: `Guardrails` gains
+  `time_fn`, and `AgentLoop` passes its own `time_fn`, so one
+  clock drives both the time budget and refill and tests can
+  script time exactly. A backwards clock grants no refill.
+- New `FailureKind.RATE_LIMITED` (recoverable, not retryable),
+  `RateLimitError` with `retry_after_seconds`, and exported
+  `ToolRateLimit`. `Guardrails.rate_limit_tokens(tool)` and
+  `rate_limit_retry_after(tool)` report bucket state for
+  inspection.
+- Bucket state is plain JSON in guardrail state, so a resumed run
+  inherits a drained bucket instead of resetting it; only elapsed
+  time refills it. Checkpoint format version is unchanged, and
+  older config and state dicts still load. Replay no longer
+  re-executes rate limited calls.
+- New example, `examples/run_rate_limit_example.py`, and seeded
+  eval, `eval/run_rate_limit_eval.py` (seed 42, 10 scenarios per
+  family, limit 1.0 per second, burst 3, synthetic templates):
+  burst handler calls fell from 209 without a limit to 30 with
+  one and mean primary tool cost from $0.020900 to $0.003000 per
+  scenario, while burst task success fell from 1.00 to 0.00 and
+  mean steps were unchanged, because a model that keeps
+  attempting still burns steps. Paced calls saw zero denials,
+  pivoting to a fallback kept success at 1.00 with half the
+  handler calls, and recovery after a denial succeeded at a cost
+  of 3 extra mean steps.
+- Test suite grows from 120 to 143 tests.
+
 ## 0.4.0 - 2026-12-26
 
 Circuit breaker cooldown backoff. A tool that stays down was probed

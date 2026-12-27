@@ -1,5 +1,5 @@
-"""Guardrails: allowlist, retry cap, circuit breaker, loop detection,
-no-progress cap.
+"""Guardrails: allowlist, retry cap, circuit breaker, rate limiting,
+loop detection, no-progress cap.
 
 Guardrail state is plain JSON-serializable data so it can ride inside
 a checkpoint and a resumed run keeps the same protections instead of
@@ -32,6 +32,18 @@ on blocked calls. Only handler failures count. Validation errors,
 unknown tools, and allowlist denials are the caller's fault, not
 evidence that the tool is down, and a success resets the count.
 
+Rate limiting covers a different shape again: a healthy tool that
+must not be called too often, because the downstream service has a
+quota, a cost per call, or a fair-use limit. Each configured tool
+gets a token bucket that refills at a steady rate up to a burst
+capacity. A call that finds the bucket empty is denied before
+execution with a recoverable observation naming the retry-after
+interval: the handler does not run and no tool cost is charged, so
+the model can pivot to another tool or retry once enough time has
+passed. The runtime never sleeps on the model's behalf. Bucket
+state is checkpointed, so resuming a run does not refill the bucket
+for free; only time on the clock refills it.
+
 Near-duplicate detection is deliberately conservative, because
 legitimately varied calls often look similar. It only compares calls
 to the same tool inside a short recent window, it needs a minimum
@@ -50,14 +62,16 @@ import hashlib
 import json
 import math
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from .errors import (
     CircuitOpenError,
     FailureKind,
     GuardrailError,
+    RateLimitError,
     ToolNotAllowedError,
 )
 
@@ -410,6 +424,68 @@ def _progress_exemption(cluster: list[dict], candidate: dict) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class ToolRateLimit:
+    """Token bucket settings for one tool.
+
+    ``rate_per_second`` is the steady refill rate and ``burst`` is
+    the bucket capacity: the most calls that can run back to back
+    after an idle period. A burst of 3 at 1.0 per second allows
+    three immediate calls, then one call per second. Every call
+    that passes the other guardrails spends one token, including
+    calls whose handler or argument validation then fails, because
+    the attempt is what a downstream quota counts. Denied calls
+    spend nothing.
+    """
+
+    rate_per_second: float
+    burst: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.rate_per_second, bool) or not isinstance(
+            self.rate_per_second, (int, float)
+        ):
+            raise ValueError("rate_per_second must be a number")
+        if not math.isfinite(self.rate_per_second) or self.rate_per_second <= 0:
+            raise ValueError("rate_per_second must be finite and > 0")
+        if isinstance(self.burst, bool) or not isinstance(self.burst, int):
+            raise ValueError("burst must be an integer")
+        if self.burst < 1:
+            raise ValueError("burst must be >= 1")
+
+    def to_dict(self) -> dict:
+        return {
+            "rate_per_second": float(self.rate_per_second),
+            "burst": self.burst,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ToolRateLimit":
+        return cls(
+            rate_per_second=data["rate_per_second"],
+            burst=data["burst"],
+        )
+
+
+def _coerce_rate_limit(tool_name: str, value: Any) -> ToolRateLimit:
+    """Accept a ToolRateLimit, a dict, or a (rate, burst) pair."""
+    if isinstance(value, ToolRateLimit):
+        return value
+    if isinstance(value, dict):
+        try:
+            return ToolRateLimit.from_dict(value)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"invalid rate limit for {tool_name!r}: {exc}"
+            ) from exc
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        return ToolRateLimit(rate_per_second=value[0], burst=value[1])
+    raise ValueError(
+        f"invalid rate limit for {tool_name!r}: expected ToolRateLimit, "
+        "dict, or (rate_per_second, burst) pair"
+    )
+
+
 @dataclass
 class GuardrailConfig:
     # None means every registered tool is allowed. An empty set denies all.
@@ -474,6 +550,16 @@ class GuardrailConfig:
     # no cap, so the cooldown keeps growing for as long as probes
     # keep failing.
     circuit_breaker_max_cooldown_actions: int = 64
+    # Per-tool token bucket rate limits, keyed by tool name. A tool
+    # with no entry is not rate limited, and the default empty dict
+    # disables rate limiting entirely, so existing runs are
+    # unchanged until a limit is configured. Values may be
+    # ToolRateLimit objects, dicts with rate_per_second and burst,
+    # or (rate_per_second, burst) pairs; they are normalised to
+    # ToolRateLimit. Buckets are per run: two runs against the same
+    # downstream service each get their own bucket, so a shared
+    # quota across processes needs a shared limiter downstream.
+    tool_rate_limits: dict[str, ToolRateLimit] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.max_retries < 0:
@@ -507,6 +593,14 @@ class GuardrailConfig:
             raise ValueError(
                 "circuit_breaker_max_cooldown_actions must be >= 0"
             )
+        if not isinstance(self.tool_rate_limits, dict):
+            raise ValueError("tool_rate_limits must be a dict")
+        normalised: dict[str, ToolRateLimit] = {}
+        for tool_name, value in self.tool_rate_limits.items():
+            if not isinstance(tool_name, str) or not tool_name:
+                raise ValueError("tool_rate_limits keys must be tool names")
+            normalised[tool_name] = _coerce_rate_limit(tool_name, value)
+        self.tool_rate_limits = normalised
 
     def to_dict(self) -> dict:
         return {
@@ -534,6 +628,10 @@ class GuardrailConfig:
             "circuit_breaker_max_cooldown_actions": (
                 self.circuit_breaker_max_cooldown_actions
             ),
+            "tool_rate_limits": {
+                tool_name: self.tool_rate_limits[tool_name].to_dict()
+                for tool_name in sorted(self.tool_rate_limits)
+            },
         }
 
     @classmethod
@@ -567,6 +665,7 @@ class GuardrailConfig:
             circuit_breaker_max_cooldown_actions=data.get(
                 "circuit_breaker_max_cooldown_actions", 64
             ),
+            tool_rate_limits=data.get("tool_rate_limits") or {},
         )
 
 
@@ -597,6 +696,13 @@ class GuardrailState:
     # cooldown clock: denied calls are not recorded and do not
     # advance it.
     recorded_action_count: int = 0
+    # Token bucket state per rate-limited tool, as
+    # {"tokens": float, "updated_at": float} on the guardrail
+    # clock. Plain JSON data, so a checkpoint carries a drained
+    # bucket across a resume instead of resetting it to full; only
+    # elapsed time refills it. A tool with no entry has a full
+    # bucket that has not been touched yet.
+    rate_limit_buckets: dict[str, dict] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -613,6 +719,13 @@ class GuardrailState:
             "circuit_blocked_attempts": dict(self.circuit_blocked_attempts),
             "circuit_cooldown_actions": dict(self.circuit_cooldown_actions),
             "recorded_action_count": self.recorded_action_count,
+            "rate_limit_buckets": {
+                tool_name: {
+                    "tokens": float(bucket["tokens"]),
+                    "updated_at": float(bucket["updated_at"]),
+                }
+                for tool_name, bucket in self.rate_limit_buckets.items()
+            },
         }
 
     @classmethod
@@ -626,6 +739,25 @@ class GuardrailState:
                         "arguments": item.get("arguments", {}),
                     }
                 )
+        buckets: dict[str, dict] = {}
+        for tool_name, bucket in data.get("rate_limit_buckets", {}).items():
+            if not isinstance(bucket, dict):
+                raise ValueError(
+                    f"rate limit bucket for {tool_name!r} must be an object"
+                )
+            try:
+                tokens = bucket["tokens"]
+                updated_at = bucket["updated_at"]
+                if isinstance(tokens, bool) or isinstance(updated_at, bool):
+                    raise ValueError("bucket values must be numeric")
+                buckets[str(tool_name)] = {
+                    "tokens": float(tokens),
+                    "updated_at": float(updated_at),
+                }
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"invalid rate limit bucket for {tool_name!r}: {exc}"
+                ) from exc
         return cls(
             action_counts=dict(data.get("action_counts", {})),
             failed_action_counts=dict(data.get("failed_action_counts", {})),
@@ -643,15 +775,24 @@ class GuardrailState:
                 data.get("circuit_cooldown_actions", {})
             ),
             recorded_action_count=data.get("recorded_action_count", 0),
+            rate_limit_buckets=buckets,
         )
 
 
 class Guardrails:
     def __init__(
-        self, config: GuardrailConfig | None = None, state: GuardrailState | None = None
+        self,
+        config: GuardrailConfig | None = None,
+        state: GuardrailState | None = None,
+        time_fn: Callable[[], float] = time.monotonic,
     ):
         self.config = config if config is not None else GuardrailConfig()
         self.state = state if state is not None else GuardrailState()
+        # The clock drives token bucket refill only. It is
+        # injectable so tests and evals can script time exactly
+        # instead of sleeping. AgentLoop passes its own time_fn, so
+        # one clock drives both the time budget and refill.
+        self.time_fn = time_fn
 
     def check_allowed(self, tool_name: str) -> None:
         allowed = self.config.allowed_tools
@@ -727,14 +868,108 @@ class Guardrails:
             )
         raise CircuitOpenError(message)
 
+    def _bucket_now(
+        self, tool_name: str, limit: ToolRateLimit
+    ) -> tuple[float, float]:
+        """Refilled (tokens, updated_at) for a bucket at this instant.
+
+        Refill is proportional to elapsed time on the guardrail
+        clock and capped at the burst capacity, so idle time banks
+        at most one burst. A clock that moves backwards grants
+        nothing and does not move ``updated_at`` backwards either,
+        so the same interval cannot be refilled twice when the
+        clock catches up. That matters on resume: a checkpoint
+        restored under a clock that restarted at zero keeps its
+        drained bucket instead of refilling for free.
+        """
+        now = float(self.time_fn())
+        if not math.isfinite(now):
+            raise ValueError("guardrail clock must return a finite time")
+        bucket = self.state.rate_limit_buckets.get(tool_name)
+        if bucket is None:
+            return float(limit.burst), now
+        updated_at = float(bucket["updated_at"])
+        elapsed = max(0.0, now - updated_at)
+        tokens = min(
+            float(limit.burst),
+            max(0.0, float(bucket["tokens"]))
+            + elapsed * limit.rate_per_second,
+        )
+        return tokens, max(updated_at, now)
+
+    def rate_limit_tokens(self, tool_name: str) -> float | None:
+        """Tokens available for a tool right now, or None if unlimited.
+
+        Inspection only: reading the level does not spend a token
+        or write refill accounting back to the state.
+        """
+        limit = self.config.tool_rate_limits.get(tool_name)
+        if limit is None:
+            return None
+        tokens, _ = self._bucket_now(tool_name, limit)
+        return tokens
+
+    def rate_limit_retry_after(self, tool_name: str) -> float | None:
+        """Seconds until the next token, or None if unlimited.
+
+        0.0 means a call would be allowed right now. Inspection
+        only, like ``rate_limit_tokens``.
+        """
+        limit = self.config.tool_rate_limits.get(tool_name)
+        if limit is None:
+            return None
+        tokens, _ = self._bucket_now(tool_name, limit)
+        if tokens >= 1.0:
+            return 0.0
+        return (1.0 - tokens) / limit.rate_per_second
+
+    def _acquire_rate_token(self, tool_name: str) -> None:
+        limit = self.config.tool_rate_limits.get(tool_name)
+        if limit is None:
+            return
+        tokens, updated_at = self._bucket_now(tool_name, limit)
+        # A small epsilon keeps exact refill arithmetic (0.1 per
+        # second for 10 seconds) from denying a call that has
+        # mathematically earned its token.
+        if tokens < 1.0 - 1e-9:
+            # Persist the refill accounting even on denial, so a
+            # checkpoint taken after denied calls carries the same
+            # bucket. The denial itself spends nothing: repeated
+            # denials at one instant report the same retry-after.
+            self.state.rate_limit_buckets[tool_name] = {
+                "tokens": tokens,
+                "updated_at": updated_at,
+            }
+            retry_after = (1.0 - tokens) / limit.rate_per_second
+            raise RateLimitError(
+                f"rate limited for {tool_name}: retry-after "
+                f"{retry_after:.6g} seconds "
+                f"(limit {limit.rate_per_second:g} per second, "
+                f"burst {limit.burst})",
+                retry_after_seconds=retry_after,
+            )
+        self.state.rate_limit_buckets[tool_name] = {
+            "tokens": max(0.0, tokens - 1.0),
+            "updated_at": updated_at,
+        }
+
     def check_before_action(self, tool_name: str, arguments: dict) -> str:
-        """Allowlist, circuit, retry, and loop checks.
+        """Allowlist, circuit, retry, loop, and rate limit checks.
 
         Returns the action fingerprint. A call denied by an open
         circuit raises CircuitOpenError, which is recoverable: the
         handler does not run and the model can choose another tool.
         Repeated attempts against an open circuit raise
-        GuardrailError instead and end the run.
+        GuardrailError instead and end the run. A call denied by an
+        empty token bucket raises RateLimitError, also recoverable,
+        naming the retry-after interval.
+
+        The rate limit check runs last and spends one token when it
+        passes, so a call denied by the allowlist, the circuit, or
+        loop detection spends nothing, while a call that passes
+        every guardrail spends its token even if validation or the
+        handler then fails. Denied calls are not recorded as
+        actions, so they do not feed the loop or retry counters.
 
         Loop detection covers three shapes: the same action repeated
         past the cap (judged on canonicalised arguments, so cosmetic
@@ -777,6 +1012,7 @@ class Guardrails:
                 f"loop detected: two-action cycle involving {tool_name}",
                 kind=FailureKind.LOOP_DETECTED,
             )
+        self._acquire_rate_token(tool_name)
         return fingerprint
 
     def _check_near_duplicate(self, tool_name: str, arguments: dict) -> None:

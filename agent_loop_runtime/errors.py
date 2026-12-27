@@ -20,6 +20,7 @@ class FailureKind(str, enum.Enum):
     TOOL_ERROR = "tool_error"
     RETRY_EXHAUSTED = "retry_exhausted"
     CIRCUIT_OPEN = "circuit_open"
+    RATE_LIMITED = "rate_limited"
     LOOP_DETECTED = "loop_detected"
     NO_PROGRESS = "no_progress"
     BUDGET_STEPS = "budget_steps"
@@ -40,9 +41,11 @@ RETRYABLE_KINDS = frozenset({FailureKind.TOOL_ERROR})
 # Kinds after which the model may still recover by choosing a different
 # action. Budget and guardrail kinds end the run by design. A circuit
 # denial is recoverable: the model can use a different tool, or wait
-# out the cooldown and let a later call probe the tool again. It is
-# not retryable, because repeating the call while the circuit is open
-# is denied without running the handler.
+# out the cooldown and let a later call probe the tool again. A rate
+# limit denial is recoverable the same way: pivot to another tool, or
+# retry once the retry-after interval has passed. Neither is
+# retryable, because repeating the call immediately is denied again
+# without running the handler.
 RECOVERABLE_KINDS = frozenset(
     {
         FailureKind.TOOL_NOT_FOUND,
@@ -50,6 +53,7 @@ RECOVERABLE_KINDS = frozenset(
         FailureKind.VALIDATION_ERROR,
         FailureKind.TOOL_ERROR,
         FailureKind.CIRCUIT_OPEN,
+        FailureKind.RATE_LIMITED,
     }
 )
 
@@ -66,6 +70,7 @@ GUARDRAIL_KINDS = frozenset(
     {
         FailureKind.RETRY_EXHAUSTED,
         FailureKind.CIRCUIT_OPEN,
+        FailureKind.RATE_LIMITED,
         FailureKind.LOOP_DETECTED,
         FailureKind.NO_PROGRESS,
         FailureKind.TOOL_NOT_ALLOWED,
@@ -118,6 +123,22 @@ class CircuitOpenError(RuntimeFailure):
     """
 
     kind = FailureKind.CIRCUIT_OPEN
+
+
+class RateLimitError(RuntimeFailure):
+    """A tool call denied because its token bucket is empty.
+
+    Deliberately not a GuardrailError: a denial is recoverable, so
+    the model can pivot to another tool or retry after the interval
+    in ``retry_after_seconds``. The handler did not run and no tool
+    tokens or cost were charged for the denied call.
+    """
+
+    kind = FailureKind.RATE_LIMITED
+
+    def __init__(self, message: str, retry_after_seconds: float = 0.0):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class ModelError(RuntimeFailure):

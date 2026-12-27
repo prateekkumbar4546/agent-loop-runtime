@@ -137,6 +137,7 @@ DENIED_KINDS = frozenset(
         FailureKind.TOOL_NOT_ALLOWED.value,
         FailureKind.LOOP_DETECTED.value,
         FailureKind.CIRCUIT_OPEN.value,
+        FailureKind.RATE_LIMITED.value,
     }
 )
 
@@ -148,8 +149,8 @@ def replay_trace(trace: Trace, registry: ToolRegistry) -> ReplayReport:
     original run (for stateful tools, build a fresh one from the same
     factory). Failed observations match when the replay also fails
     with the same failure kind. Calls a guardrail denied before
-    execution (allowlist, loop detection, open circuit) are not
-    re-executed; they match as denials.
+    execution (allowlist, loop detection, open circuit, rate limit)
+    are not re-executed; they match as denials.
     """
     report = ReplayReport()
     pending: tuple[int, str, dict] | None = None

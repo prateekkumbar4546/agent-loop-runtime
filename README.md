@@ -2,8 +2,9 @@
 
 A small, dependency-free runtime for the plan, act, observe, reflect
 loop, with the controls that make a loop safe to run unattended:
-budgets, guardrails, a failure taxonomy, trace recording with replay,
-and checkpoint and resume.
+budgets, guardrails including per-tool circuit breakers and rate
+limits, a failure taxonomy, trace recording with replay, and
+checkpoint and resume.
 
 Python 3.10 or newer, standard library only. No network calls. The
 model is an interface you implement; the repo ships a deterministic
@@ -27,8 +28,9 @@ python3 examples/run_examples.py
 python3 eval/run_eval.py
 python3 eval/run_loop_detection_eval.py
 python3 eval/run_circuit_breaker_eval.py
-eval/run_circuit_backoff_eval.py
 python3 eval/run_circuit_backoff_eval.py
+python3 eval/run_rate_limit_eval.py
+python3 examples/run_rate_limit_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -58,10 +60,9 @@ Each run moves through four phases:
    history of past actions and observations, and returns either a
    tool action or a finish action with the final answer.
 3. **Observe.** The runtime checks the allowlist, circuit breaker,
-   retry cap, and loop detector, validates arguments against the tool
-   schema, charges the
-   tool call to the budget, runs the handler, and records the result
-   as an observation. Recoverable failures become observations the
+   retry cap, loop detector, and rate limiter, validates arguments
+   against the tool schema, charges the tool call to the budget,
+   runs the handler, and records the result as an observation. Recoverable failures become observations the
    model can react to instead of crashing the run.
 4. **Reflect.** The model reports whether the step made progress.
    Consecutive no-progress reflections trip the no-progress guardrail.
@@ -107,7 +108,7 @@ handler receives a deep copy so it cannot mutate the recorded action.
 
 ## Guardrails
 
-`GuardrailConfig` controls five protections plus observation size:
+`GuardrailConfig` controls six protections plus observation size:
 
 - **Allowlist.** `allowed_tools` restricts which registered tools may
   run. A denied call is a recoverable observation, not a crash.
@@ -118,6 +119,10 @@ handler receives a deep copy so it cannot mutate the recorded action.
   consecutive failures. Denied calls do not run the handler or charge
   the tool cost, and the model can pivot to another tool. Details
   below.
+- **Rate limiting.** A tool with a configured token bucket may run
+  at most its burst back to back, then at its refill rate. Denied
+  calls do not run the handler or charge the tool cost, and the
+  denial names the retry-after interval. Details below.
 - **Loop detection.** The same tool with the same arguments may run
   at most `max_repeated_action` times, judged on canonicalised
   arguments so cosmetic variation does not reset the count. A
@@ -130,8 +135,8 @@ handler receives a deep copy so it cannot mutate the recorded action.
   the model sees them, with the truncation flagged on the observation.
 
 Guardrail state is plain JSON data and is stored in checkpoints, so a
-resumed run keeps its loop and retry counters instead of resetting
-them.
+resumed run keeps its loop, retry, circuit, and rate limit state
+instead of resetting them.
 
 ### Near-duplicate loop detection
 
@@ -280,19 +285,97 @@ consecutive failures; the breaker is the backstop for reflections
 that keep claiming progress, and for runs where other tools succeed
 in between while one tool keeps failing.
 
+### Per-tool rate limiting
+
+The circuit breaker reacts to failure. Rate limiting is for a
+healthy tool that must not be called too often: a downstream
+quota, a per-call price, or a fair-use limit that a bursting model
+would trip in seconds. Each configured tool gets a token bucket.
+The bucket holds up to `burst` tokens and refills at
+`rate_per_second`; a call that passes the other guardrails spends
+one token. A burst of 3 at 1.0 per second allows three immediate
+calls, then one call per second. Idle time banks at most one
+burst, so a long pause does not earn an unlimited run later.
+
+A call that finds the bucket empty is denied before execution with
+a recoverable `rate_limited` observation naming the retry-after
+interval, for example `retry-after 1 seconds`. The handler does
+not run and no tool tokens or cost are charged, so the model can
+pivot to another tool, which has its own bucket or none, or retry
+the same call once enough time has passed. The runtime never
+sleeps on the model's behalf: waiting is the caller's and model's
+decision, expressed as other work or a later run. Denied calls
+spend nothing and are not recorded as actions, so hammering a
+drained bucket neither drains it further nor feeds the loop and
+retry counters. It does still cost a step and a model call per
+attempt, so a model that ignores the denial burns its step budget
+instead of the tool budget. There is no blocked-attempt stop rule
+for rate limiting; the step budget is the bound.
+
+Rate limiting is opt-in per tool. A tool with no entry in
+`tool_rate_limits` is unlimited, and the default empty dict
+changes nothing for existing runs.
+
+```python
+from agent_loop_runtime import GuardrailConfig, ToolRateLimit
+
+guardrails = GuardrailConfig(
+    tool_rate_limits={
+        "search": ToolRateLimit(rate_per_second=1.0, burst=3),
+        "fetch": {"rate_per_second": 0.5, "burst": 2},
+    }
+)
+```
+
+The check runs last, after the allowlist, circuit breaker, retry
+cap, and loop detection, so a call denied by those spends no
+token. A call that passes every guardrail spends its token even
+if argument validation or the handler then fails, because the
+attempt is what a downstream quota counts, and exempting malformed
+calls would let them bypass the limit entirely. Bucket state is
+plain JSON in guardrail state, so a checkpoint carries a drained
+bucket across a resume: resuming does not refill it, only elapsed
+time does. Supply the same `tool_rate_limits` config on resume,
+as with the other guardrails. `Guardrails.rate_limit_tokens(tool)`
+and `Guardrails.rate_limit_retry_after(tool)` report the current
+level and wait for inspection, or `None` for an unlimited tool.
+
+Time comes from an injectable clock. `AgentLoop` passes its
+`time_fn` to the guardrails, so one clock drives both the time
+budget and bucket refill, and tests and evals can script time
+exactly instead of sleeping. A frozen clock never refills a bucket
+and never trips the time budget. A clock that moves backwards,
+for example a checkpoint restored under a clock that restarted,
+grants no refill and does not move the bucket timestamp backwards,
+so the same interval cannot be refilled twice.
+
+The limits are deliberate. Buckets are per run and per process:
+two runs against the same downstream service each get their own
+bucket, so a quota shared across processes still needs a shared
+limiter downstream. The burst is real: `burst` calls can land at
+the same instant by design, so set it to what the downstream can
+absorb at once, not to an average. And the limiter protects the
+tool, not the task: a burst the task genuinely needed will be
+denied and reported, not made to succeed, which the eval below
+shows in its success column.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
 `tool_not_allowed`, `validation_error`, `tool_error`,
-`retry_exhausted`, `circuit_open`, `loop_detected`, `no_progress`,
+`retry_exhausted`, `circuit_open`, `rate_limited`, `loop_detected`,
+`no_progress`,
 `budget_steps`,
 `budget_tokens`, `budget_cost`, `budget_time`, `model_error`,
 `checkpoint_error`, `replay_mismatch`, or `unknown`. Each kind carries
 two flags: whether retrying the identical action could plausibly
 succeed, and whether the model can recover by choosing a different
-action. Validation, allowlist, and circuit failures are recoverable
-but not retryable: the same arguments would fail the same way, or
-the call would be denied again while the circuit is open. Budget
+action. Validation, allowlist, circuit, and rate limit failures
+are recoverable but not retryable: the same arguments would fail
+the same way, or the call would be denied again while the circuit
+is open or the bucket is empty. A rate limited call becomes
+viable after its retry-after interval, which is a different
+action in time, not an immediate retry. Budget
 failures and the fatal guardrail failures end the run by design.
 Callers branch on the kind instead of matching message text.
 
@@ -303,9 +386,9 @@ Every phase transition is recorded as a JSON-serializable trace event.
 registry)` re-executes the recorded tool actions against a fresh
 registry and compares each new observation with the recorded one,
 including matching failure kinds for failed calls. Calls a guardrail
-denied before execution (allowlist, loop detection, open circuit) are
-not re-executed during replay either, so replay cannot produce side
-effects the original run prevented. Replay never calls a model. It answers a narrower question: do the tools still behave
+denied before execution (allowlist, loop detection, open circuit,
+rate limit) are not re-executed during replay either, so replay
+cannot produce side effects the original run prevented. Replay never calls a model. It answers a narrower question: do the tools still behave
 the way the trace says they did? That catches tool changes and
 non-determinism after the fact. For stateful tools, build the replay
 registry from the same factory so it starts in the same state.
@@ -315,7 +398,8 @@ registry from the same factory so it starts in the same state.
 Pass `checkpoint_path` to `run` and the runtime writes an atomic JSON
 checkpoint after every step and at the end of the run. Pass
 `resume_from` with that path to continue: plan, history, usage,
-guardrail state, failures, and trace are restored. Usage carries
+guardrail state (including circuit and token bucket state),
+failures, and trace are restored. Usage carries
 over, so the resumed budget must cover the whole run, not just the
 remaining part. Elapsed time from the earlier segment counts against
 the time budget. Stateful tool state is the caller's responsibility:
@@ -504,6 +588,49 @@ variation, and the counts are exact by construction, so this
 measures the cooldown schedule mechanics, not a real model or a
 real outage.
 
+## Evaluation: rate limiting
+
+`eval/run_rate_limit_eval.py` runs scripted caller shapes through
+the full loop twice on the same scripted clock, with a token
+bucket on the primary tool (1.0 per second, burst 3) and with no
+limit, which is the previous behaviour. Time is scripted, never
+slept through. The burst family fires 18 to 24 attempts at one
+frozen instant and counts the task as successful only if every
+attempt ran. The paced family attempts once per scripted second.
+The pivot family bursts, then falls back to another tool. The
+recovery family searches until denied, spends the retry-after
+interval on other work, then searches again. Reflections always
+report progress, so the no-progress guardrail stays out of the
+comparison.
+
+Results for seed 42, 10 scenarios per family, mean primary handler
+calls per scenario:
+
+| Family | Kind | Handler calls limited | Handler calls unlimited | Denials limited | Success limited | Success unlimited | Mean steps limited | Mean steps unlimited |
+|---|---|---|---|---|---|---|---|---|
+| burst | harm | 3.00 | 20.90 | 179 | 0.00 | 1.00 | 21.90 | 21.90 |
+| paced | legit | 10.00 | 10.00 | 0 | 1.00 | 1.00 | 11.00 | 11.00 |
+| burst_then_pivot | legit | 3.00 | 6.00 | 30 | 1.00 | 1.00 | 8.00 | 8.00 |
+| refill_recovery | tradeoff | 4.00 | 4.00 | 10 | 1.00 | 1.00 | 8.00 | 5.00 |
+
+In the burst family the handler ran 30 times with the limiter and
+209 times without, and mean primary tool cost per scenario fell
+from $0.020900 to $0.003000, because denied calls charge no tool
+cost. Read the rest honestly. Burst success is 0.00 with the
+limiter: a task that truly needs 21 calls at one instant cannot
+have them, and the limiter reports that instead of quietly
+spending the quota. Mean steps are identical on both sides,
+because the scripted model keeps attempting; the limiter saves
+handler calls and tool cost, not steps or model cost, unless the
+model reacts to the denial by pivoting or waiting. The pivot
+family shows that reaction succeeding with half the handler
+calls, and paced calls are untouched, with zero denials. Recovery
+after a denial works but costs 3 extra mean steps spent on other
+work while the bucket refills. The scenarios are synthetic
+templates with seeded variation, and the counts are exact by
+construction, so this measures the limiter mechanics, not a real
+model or a real downstream quota.
+
 ## Project layout
 
 ```
@@ -511,7 +638,8 @@ agent_loop_runtime/
   runtime.py      loop, stopping criteria, checkpoint and resume
   tools.py        tool registry and schema validation
   budgets.py      step, token, cost, and time budgets
-  guardrails.py   allowlist, retries, loop and no-progress detection
+  guardrails.py   allowlist, retries, circuit breaker, rate
+                  limiting, loop and no-progress detection
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -520,10 +648,14 @@ agent_loop_runtime/
   loop_detection_eval.py  seeded near-duplicate detection eval
   circuit_breaker_eval.py  seeded circuit breaker eval
   circuit_backoff_eval.py  seeded cooldown backoff eval
+  rate_limit_eval.py       seeded rate limit eval
 examples/run_examples.py
+examples/run_rate_limit_example.py
 eval/run_eval.py
 eval/run_loop_detection_eval.py
 eval/run_circuit_breaker_eval.py
+eval/run_circuit_backoff_eval.py
+eval/run_rate_limit_eval.py
 tests/            unittest suite, no third-party packages
 ```
 
@@ -543,6 +675,13 @@ tests/            unittest suite, no third-party packages
   slower the longer the outage lasts, up to the configured cap; the
   schedule has no jitter, so many runs started together against the
   same tool probe in step unless their base cooldowns differ.
+- Rate limiting is per run and per process, with no shared bucket
+  across runs or machines, and the runtime never sleeps to wait
+  out a retry-after interval. A model that ignores denials burns
+  steps and model cost until the step budget stops it, and a
+  burst up to the configured capacity lands at one instant by
+  design. Calls that pass the guardrails spend a token even when
+  validation or the handler then fails.
 - Loop detection is lexical, not semantic. Cosmetic variation,
   reordering, jitter, and small additions to longer arguments are
   caught, but a genuine paraphrase, a synonym swap in a short

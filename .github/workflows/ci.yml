@@ -26,3 +26,7 @@ jobs:
         run: python eval/run_loop_detection_eval.py --seed 42 --per-family 10
       - name: Run circuit breaker eval
         run: python eval/run_circuit_breaker_eval.py --seed 42 --per-family 10
+      - name: Run rate limit eval
+        run: python eval/run_rate_limit_eval.py --seed 42 --per-family 10
+      - name: Run rate limit example
+        run: python examples/run_rate_limit_example.py

@@ -18,8 +18,9 @@ Stopping criteria, in the order they can fire:
 2. The model emits a finish action.
 3. The model reflection asks to stop.
 4. A guardrail fires (loop, no progress, retry cap, repeated
-   attempts against an open circuit; allowlist and single circuit
-   denials are recoverable and do not stop the run by themselves).
+   attempts against an open circuit; allowlist, single circuit,
+   and rate limit denials are recoverable and do not stop the run
+   by themselves).
 5. A budget cap is hit (steps, tokens, cost, time).
 6. The model raises, classified as MODEL_ERROR.
 """
@@ -299,6 +300,10 @@ class AgentLoop:
         self.budget = budget if budget is not None else Budget()
         self.guardrail_config = guardrails if guardrails is not None else GuardrailConfig()
         self.success_predicate = success_predicate
+        # One injectable clock drives both the time budget and
+        # token bucket refill, so a scripted clock makes both
+        # deterministic. A frozen clock therefore never refills a
+        # bucket and never trips the time budget.
         self.time_fn = time_fn
 
     def run(
@@ -334,7 +339,9 @@ class AgentLoop:
             trace = checkpoint.trace
             tracker = BudgetTracker(self.budget, copy.deepcopy(checkpoint.usage))
             guardrails = Guardrails(
-                self.guardrail_config, copy.deepcopy(checkpoint.guardrail_state)
+                self.guardrail_config,
+                copy.deepcopy(checkpoint.guardrail_state),
+                time_fn=self.time_fn,
             )
             # Elapsed time from the earlier segment counts against the
             # time budget, so back-date the start by the saved usage.
@@ -344,7 +351,9 @@ class AgentLoop:
             failures = []
             trace = Trace(task=task)
             tracker = BudgetTracker(self.budget)
-            guardrails = Guardrails(self.guardrail_config)
+            guardrails = Guardrails(
+                self.guardrail_config, time_fn=self.time_fn
+            )
             try:
                 plan = self.model.plan(task, self.registry.schemas())
                 tracker.charge(tokens=plan.tokens, cost_usd=plan.cost_usd)
@@ -494,11 +503,11 @@ class AgentLoop:
         """Run one tool action. Returns (observation, fatal stop or None).
 
         Recoverable failures (unknown tool, allowlist, circuit denial,
-        validation, tool error) become observations the model can react
-        to. A circuit denial happens before the tool charge, so a
-        blocked call costs a step and the model call but no tool
-        tokens or cost, and the handler never runs. Guardrail and
-        budget failures are fatal to the run.
+        rate limit denial, validation, tool error) become observations
+        the model can react to. Circuit and rate limit denials happen
+        before the tool charge, so a blocked call costs a step and the
+        model call but no tool tokens or cost, and the handler never
+        runs. Guardrail and budget failures are fatal to the run.
         """
         tool_name = action.tool_name or ""
         try:
@@ -511,7 +520,7 @@ class AgentLoop:
                 Observation(tool_name, False, error=str(exc), error_kind=exc.kind.value),
                 StopReason.GUARDRAIL,
             )
-        except Exception as exc:  # allowlist or circuit denial: recoverable
+        except Exception as exc:  # allowlist, circuit, or rate denial
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
             return (
