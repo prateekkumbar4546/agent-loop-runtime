@@ -167,6 +167,26 @@ def replay_trace(trace: Trace, registry: ToolRegistry) -> ReplayReport:
             pending = None
             expected_ok = event.payload.get("ok", False)
             expected_kind = event.payload.get("error_kind")
+            # A step served by a fallback chain recorded every
+            # attempt. Replay re-executes the attempt that decided
+            # the observation: the serving fallback on success, or
+            # the last attempt on failure, with its recorded
+            # arguments and deadline slice. Earlier attempts are
+            # not re-run, so a stateful primary whose side effects
+            # the fallback depended on can still mismatch; that is
+            # reported, not hidden.
+            attempts = event.payload.get("fallback_attempts") or []
+            if attempts:
+                serving = next(
+                    (a for a in attempts if a.get("ok")), attempts[-1]
+                )
+                tool_name = serving["tool_name"]
+                arguments = serving.get("arguments") or {}
+                deadline_seconds = serving.get("deadline_seconds")
+                if not expected_ok:
+                    expected_kind = serving.get("error_kind")
+            else:
+                deadline_seconds = event.payload.get("deadline_seconds")
             if not expected_ok and expected_kind in DENIED_KINDS:
                 report.entries.append(
                     ReplayEntry(
@@ -183,7 +203,7 @@ def replay_trace(trace: Trace, registry: ToolRegistry) -> ReplayReport:
                 actual_output = registry.call(
                     tool_name,
                     copy.deepcopy(arguments),
-                    deadline_seconds=event.payload.get("deadline_seconds"),
+                    deadline_seconds=deadline_seconds,
                 )
                 actual_ok, actual_kind = True, None
             except Exception as exc:  # replay compares failures too

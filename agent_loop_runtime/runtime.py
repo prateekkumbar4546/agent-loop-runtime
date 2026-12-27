@@ -20,7 +20,9 @@ Stopping criteria, in the order they can fire:
 4. A guardrail fires (loop, no progress, retry cap, repeated
    attempts against an open circuit; allowlist, single circuit,
    rate limit, and deadline denials are recoverable and do not
-   stop the run by themselves).
+   stop the run by themselves). A configured fallback chain can
+   rescue the retry cap and blocked-circuit stops when a
+   substitute tool serves the step.
 5. A budget cap is hit (steps, tokens, cost, time).
 6. The model raises, classified as MODEL_ERROR.
 """
@@ -46,6 +48,11 @@ from .errors import (
     GuardrailError,
     classify_exception,
     make_failure_record,
+)
+from .fallbacks import (
+    FallbackAttempt,
+    FallbackPolicy,
+    coerce_fallback_policy,
 )
 from .guardrails import GuardrailConfig, GuardrailState, Guardrails
 from .tools import ToolRegistry
@@ -139,12 +146,33 @@ class Observation:
     # been granted; None when no slice was computed, for example
     # an unknown tool or an older checkpoint.
     deadline_seconds: float | None = None
+    # Fallback chain outcome. ``served_by`` names the fallback
+    # tool that produced the output when the primary failed and a
+    # substitute served the step; None means the primary tool
+    # itself served it, or nothing did. ``fallback_attempts``
+    # records the primary attempt and every fallback attempt in
+    # order, and stays empty when no chain fired, so observations
+    # from runs without chains look exactly as they did before.
+    served_by: str | None = None
+    fallback_attempts: list[FallbackAttempt] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        data["fallback_attempts"] = [
+            attempt.to_dict() for attempt in self.fallback_attempts
+        ]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Observation":
+        data = dict(data)
+        attempts = data.get("fallback_attempts") or []
+        data["fallback_attempts"] = [
+            attempt
+            if isinstance(attempt, FallbackAttempt)
+            else FallbackAttempt.from_dict(attempt)
+            for attempt in attempts
+        ]
         return cls(**data)
 
 
@@ -299,6 +327,7 @@ class AgentLoop:
         budget: Budget | None = None,
         guardrails: GuardrailConfig | None = None,
         deadline: DeadlinePolicy | None = None,
+        fallbacks: FallbackPolicy | dict | None = None,
         success_predicate: Callable[[list[HistoryEntry]], bool] | None = None,
         time_fn: Callable[[], float] = time.monotonic,
     ):
@@ -311,6 +340,18 @@ class AgentLoop:
             raise ValueError(
                 "cleanup_reserve_seconds must be smaller than "
                 "budget max_seconds, or no ordinary tool could ever run"
+            )
+        self.fallback_policy = coerce_fallback_policy(fallbacks)
+        # Fail fast on a chain that names a tool the registry does
+        # not have. Discovering a typo at the moment the primary
+        # fails, mid-run and mid-outage, is the worst time to learn
+        # the degradation path was never real. Register every tool
+        # before constructing the loop.
+        unknown = self.fallback_policy.tool_names() - set(registry.names())
+        if unknown:
+            raise ValueError(
+                "fallback policy names unregistered tools: "
+                f"{sorted(unknown)}"
             )
         self.success_predicate = success_predicate
         # One injectable clock drives both the time budget and
@@ -511,6 +552,15 @@ class AgentLoop:
             trace=trace,
         )
 
+    # Fatal kinds a fallback success can rescue. Both say the
+    # primary tool is not serving, which is what a chain exists
+    # for. Loop detection and budget stops are never rescuable:
+    # one means the model is repeating itself, the other means
+    # there is nothing left to spend on a substitute.
+    _RESCUABLE_FATAL_KINDS = frozenset(
+        {FailureKind.RETRY_EXHAUSTED.value, FailureKind.CIRCUIT_OPEN.value}
+    )
+
     def _execute(
         self,
         action: Action,
@@ -520,7 +570,124 @@ class AgentLoop:
         failures: list[FailureRecord],
         started: float,
     ) -> tuple[Observation, StopReason | None]:
-        """Run one tool action. Returns (observation, fatal stop or None).
+        """Run one tool action, degrading through its fallback chain.
+
+        The primary attempt runs first. When it fails with a kind
+        the policy triggers on, or with a rescuable fatal (retry
+        cap, blocked attempts on an open circuit), each fallback
+        step is tried in order inside the same step, through the
+        full execution path. The first success serves the step:
+        the observation carries its output, ``served_by`` names
+        the substitute, and ``fallback_attempts`` records every
+        attempt. When no fallback succeeds, the observation
+        reports the last attempt and summarises the chain, and a
+        rescuable fatal from any attempt stops the run. A fatal
+        that is not rescuable, loop detection or budget, stops
+        the chain where it stands.
+        """
+        tool_name = action.tool_name or ""
+        observation, fatal, fatal_kind = self._execute_once(
+            tool_name, action.arguments, step, tracker, guardrails,
+            failures, started,
+        )
+        chain = self.fallback_policy.chain_for(tool_name)
+        if observation.ok or not chain:
+            return observation, fatal
+        if fatal is not None and fatal_kind not in self._RESCUABLE_FATAL_KINDS:
+            return observation, fatal
+        if fatal is None and not self.fallback_policy.triggers_on(
+            observation.error_kind
+        ):
+            return observation, fatal
+
+        attempts = [
+            FallbackAttempt(
+                tool_name=tool_name,
+                ok=False,
+                arguments=copy.deepcopy(action.arguments),
+                error=observation.error,
+                error_kind=observation.error_kind,
+                deadline_seconds=observation.deadline_seconds,
+            )
+        ]
+        pending_fatal = fatal
+        last = observation
+        for fallback_step in chain:
+            arguments, missing = fallback_step.build_arguments(
+                action.arguments
+            )
+            if missing is not None:
+                message = (
+                    f"fallback {fallback_step.tool_name} for "
+                    f"{tool_name} maps argument from {missing!r}, "
+                    "which the primary call did not carry"
+                )
+                failures.append(
+                    make_failure_record(
+                        FailureKind.VALIDATION_ERROR, message, step,
+                        fallback_step.tool_name,
+                    )
+                )
+                attempts.append(
+                    FallbackAttempt(
+                        tool_name=fallback_step.tool_name,
+                        ok=False,
+                        arguments=arguments,
+                        error=message,
+                        error_kind=FailureKind.VALIDATION_ERROR.value,
+                    )
+                )
+                last = Observation(
+                    fallback_step.tool_name, False, error=message,
+                    error_kind=FailureKind.VALIDATION_ERROR.value,
+                )
+                continue
+            attempt_obs, attempt_fatal, attempt_fatal_kind = (
+                self._execute_once(
+                    fallback_step.tool_name, arguments, step, tracker,
+                    guardrails, failures, started,
+                )
+            )
+            attempts.append(
+                FallbackAttempt(
+                    tool_name=fallback_step.tool_name,
+                    ok=attempt_obs.ok,
+                    arguments=copy.deepcopy(arguments),
+                    error=attempt_obs.error,
+                    error_kind=attempt_obs.error_kind,
+                    deadline_seconds=attempt_obs.deadline_seconds,
+                )
+            )
+            if attempt_obs.ok:
+                attempt_obs.served_by = fallback_step.tool_name
+                attempt_obs.fallback_attempts = attempts
+                return attempt_obs, None
+            last = attempt_obs
+            if attempt_fatal is not None:
+                if attempt_fatal_kind in self._RESCUABLE_FATAL_KINDS:
+                    pending_fatal = pending_fatal or attempt_fatal
+                    continue
+                attempt_obs.fallback_attempts = attempts
+                return attempt_obs, attempt_fatal
+        summary = "; ".join(
+            f"{attempt.tool_name} failed ({attempt.error_kind})"
+            for attempt in attempts
+        )
+        last.error = f"fallback chain exhausted: {summary}. Last error: {last.error}"
+        last.fallback_attempts = attempts
+        return last, pending_fatal
+
+    def _execute_once(
+        self,
+        tool_name: str,
+        arguments: dict,
+        step: int,
+        tracker: BudgetTracker,
+        guardrails: Guardrails,
+        failures: list[FailureRecord],
+        started: float,
+    ) -> tuple[Observation, StopReason | None, str | None]:
+        """Run one tool call. Returns (observation, fatal, fatal kind).
 
         Recoverable failures (unknown tool, allowlist, circuit denial,
         rate limit denial, deadline denial, validation, tool error,
@@ -530,9 +697,10 @@ class AgentLoop:
         and circuit, rate limit, and deadline denials happen before
         the tool charge, so a blocked call costs a step and the model
         call but no tool tokens or cost, and the handler never runs.
-        Guardrail and budget failures are fatal to the run.
+        Guardrail and budget failures are fatal to the run, and the
+        fatal kind tells the fallback orchestrator whether a
+        substitute success may rescue the step.
         """
-        tool_name = action.tool_name or ""
         try:
             spec = self.registry.get(tool_name)
         except Exception:
@@ -561,6 +729,7 @@ class AgentLoop:
                         deadline_seconds=exc.slice_seconds,
                     ),
                     None,
+                    None,
                 )
         slice_seconds = granted.seconds if granted is not None else None
         # Record the slice only when it carries information: a
@@ -577,7 +746,7 @@ class AgentLoop:
             recorded_slice = None
 
         try:
-            fingerprint = guardrails.check_before_action(tool_name, action.arguments)
+            fingerprint = guardrails.check_before_action(tool_name, arguments)
         except GuardrailError as exc:
             failures.append(
                 make_failure_record(exc.kind, str(exc), step, tool_name)
@@ -588,6 +757,7 @@ class AgentLoop:
                     error_kind=exc.kind.value, deadline_seconds=recorded_slice,
                 ),
                 StopReason.GUARDRAIL,
+                exc.kind.value,
             )
         except Exception as exc:  # allowlist, circuit, or rate denial
             kind = classify_exception(exc)
@@ -597,6 +767,7 @@ class AgentLoop:
                     tool_name, False, error=str(exc),
                     error_kind=kind.value, deadline_seconds=recorded_slice,
                 ),
+                None,
                 None,
             )
 
@@ -614,30 +785,32 @@ class AgentLoop:
                     error_kind=exc.kind.value, deadline_seconds=recorded_slice,
                 ),
                 StopReason.BUDGET,
+                exc.kind.value,
             )
         except Exception as exc:  # unknown tool: recoverable
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
             guardrails.record_action(
                 fingerprint, ok=False, tool_name=tool_name,
-                arguments=action.arguments, failure_kind=kind.value,
+                arguments=arguments, failure_kind=kind.value,
             )
             return (
                 Observation(tool_name, False, error=str(exc), error_kind=kind.value),
+                None,
                 None,
             )
 
         call_started = self.time_fn()
         try:
             output = self.registry.call(
-                tool_name, action.arguments, deadline_seconds=slice_seconds
+                tool_name, arguments, deadline_seconds=slice_seconds
             )
         except Exception as exc:
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
             guardrails.record_action(
                 fingerprint, ok=False, tool_name=tool_name,
-                arguments=action.arguments, failure_kind=kind.value,
+                arguments=arguments, failure_kind=kind.value,
             )
             return self._failed_observation(
                 tool_name, str(exc), kind, fingerprint, guardrails,
@@ -659,7 +832,7 @@ class AgentLoop:
             failures.append(make_failure_record(kind, message, step, tool_name))
             guardrails.record_action(
                 fingerprint, ok=False, tool_name=tool_name,
-                arguments=action.arguments, failure_kind=kind.value,
+                arguments=arguments, failure_kind=kind.value,
             )
             return self._failed_observation(
                 tool_name, message, kind, fingerprint, guardrails,
@@ -668,7 +841,7 @@ class AgentLoop:
 
         guardrails.record_action(
             fingerprint, ok=True, tool_name=tool_name,
-            arguments=action.arguments,
+            arguments=arguments,
         )
         truncated = False
         if isinstance(output, str):
@@ -686,12 +859,13 @@ class AgentLoop:
                 deadline_seconds=recorded_slice,
             ),
             None,
+            None,
         )
 
     def _failed_observation(
         self, tool_name, message, kind, fingerprint, guardrails,
         failures, step, slice_seconds,
-    ) -> tuple[Observation, StopReason | None]:
+    ) -> tuple[Observation, StopReason | None, str | None]:
         """Observation for a handler failure, with the retry cap.
 
         The cap is enforced here, right after the failure that
@@ -713,8 +887,12 @@ class AgentLoop:
                     FailureKind.RETRY_EXHAUSTED, cap_message, step, tool_name
                 )
             )
-            return observation, StopReason.GUARDRAIL
-        return observation, None
+            return (
+                observation,
+                StopReason.GUARDRAIL,
+                FailureKind.RETRY_EXHAUSTED.value,
+            )
+        return observation, None, None
 
     def _save_checkpoint(
         self, path, task, plan, history, tracker, guardrails, failures, trace

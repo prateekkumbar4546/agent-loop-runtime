@@ -34,3 +34,7 @@ jobs:
         run: python eval/run_deadline_eval.py --seed 42 --per-family 10
       - name: Run deadline example
         run: python examples/run_deadline_example.py
+      - name: Run fallback eval
+        run: python eval/run_fallback_eval.py --seed 42 --per-family 10
+      - name: Run fallback example
+        run: python examples/run_fallback_example.py

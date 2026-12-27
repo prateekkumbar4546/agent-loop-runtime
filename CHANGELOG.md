@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.7.0 - 2026-12-27
+
+Graceful degradation fallback chains. When a primary tool
+failed, the model had to notice the failure observation and
+pivot to a substitute tool on a later step, spending a model
+call and depending on the model knowing which tools substitute
+for which.
+
+- New `FallbackPolicy` on `AgentLoop` (also accepted as a plain
+  chains dict): per primary tool, an ordered list of substitute
+  tools tried inside the same step until one succeeds or the
+  chain runs out. A plain tool name passes the primary arguments
+  through; `FallbackStep` maps argument names from the primary
+  call and adds static arguments, with mapped values overlaying
+  static defaults. A mapped source the primary call did not
+  carry fails that attempt with a validation error before
+  anything runs. Chains hold at most 8 steps, may not repeat a
+  tool or contain the primary, and every named tool must be
+  registered before the loop is constructed, so a typo fails at
+  startup instead of mid-outage.
+- Chains trigger on `tool_error`, `circuit_open`,
+  `rate_limited`, `deadline_exceeded`, and `deadline_overrun`;
+  `trigger_kinds` can narrow the set. Validation errors, unknown
+  tools, and allowlist denials never trigger and are rejected as
+  trigger kinds, because degrading around a deterministic caller
+  or configuration error would mask the bug. A deadline denial
+  can degrade to a cleanup tool that may spend the reserve.
+- Every fallback attempt goes through the full execution path:
+  a fresh deadline slice, allowlist, circuit breaker, retry cap,
+  loop detector, rate limiter, argument validation, and the
+  token and cost charge. A circuit-open or rate limited fallback
+  is skipped by denial and the chain moves on. A budget stop
+  during a fallback charge ends the run, and loop detection
+  stops the chain where it stands. The retry cap and the
+  blocked-attempts limit on an open circuit are rescuable: a
+  fallback success continues the run degraded, and the fatal
+  stands when no fallback succeeds. Attempts count as executed
+  actions, so repeated rescued calls still trip loop detection.
+  Chains are one level deep; a fallback tool's own chain does
+  not fire for a fallback attempt.
+- Observations record the outcome: `served_by` names the
+  substitute that produced the output, and `fallback_attempts`
+  lists the primary attempt and every fallback attempt with
+  arguments, error kinds, and deadline slices. An exhausted
+  chain reports the last attempt with an error summarising every
+  attempt, and the primary failure stays in the failure list
+  even when a step was rescued. Exported `FallbackPolicy`,
+  `FallbackStep`, `FallbackAttempt`, `FALLBACK_TRIGGER_KINDS`,
+  and `DEFAULT_TRIGGER_KINDS`. Checkpoint format version is
+  unchanged and older observation dicts still load; supply the
+  same policy on resume. Replay re-executes the attempt that
+  decided the observation, the serving fallback or the last
+  attempt, with its recorded arguments and slice.
+- New example, `examples/run_fallback_example.py`, and seeded
+  eval, `eval/run_fallback_eval.py` (seed 42, 10 scenarios per
+  family, primary 100 tokens per call, fallback 40, synthetic
+  templates, naive model that never pivots): a primary outage
+  succeeded in 1.00 of scenarios with the chain against 0.00
+  without, in 2.00 mean steps against 5.70. A healthy primary
+  was untouched, with zero fallback calls. With both tools down
+  success stayed 0.00 on both sides at 1190 mean tokens against
+  974, because the chain tries a substitute inside every step
+  when nothing can serve it. A flaky primary succeeded on both
+  sides, sooner with the chain, with every answer served by the
+  degraded source.
+
 ## 0.6.0 - 2026-12-26
 
 Deadline budget propagation. The time budget was discovered at

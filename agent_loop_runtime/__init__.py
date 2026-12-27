@@ -16,6 +16,13 @@ from .errors import (
     ToolValidationError,
     classify_exception,
 )
+from .fallbacks import (
+    DEFAULT_TRIGGER_KINDS,
+    FALLBACK_TRIGGER_KINDS,
+    FallbackAttempt,
+    FallbackPolicy,
+    FallbackStep,
+)
 from .guardrails import (
     GuardrailConfig,
     GuardrailState,
@@ -39,7 +46,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "Action",
@@ -53,10 +60,15 @@ __all__ = [
     "DeadlineExceededError",
     "DeadlineOverrunError",
     "DeadlinePolicy",
+    "DEFAULT_TRIGGER_KINDS",
     "DeadlineSlice",
     "DeterministicMockModel",
+    "FALLBACK_TRIGGER_KINDS",
     "FailureKind",
     "FailureRecord",
+    "FallbackAttempt",
+    "FallbackPolicy",
+    "FallbackStep",
     "GuardrailConfig",
     "GuardrailError",
     "GuardrailState",

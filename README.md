@@ -2,8 +2,9 @@
 
 A small, dependency-free runtime for the plan, act, observe, reflect
 loop, with the controls that make a loop safe to run unattended:
-budgets with deadline propagation, guardrails including per-tool
-circuit breakers and rate limits, a failure taxonomy, trace
+budgets with deadline propagation, graceful degradation fallback
+chains, guardrails including per-tool circuit breakers and rate
+limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
 Python 3.10 or newer, standard library only. No network calls. The
@@ -30,10 +31,11 @@ python3 eval/run_loop_detection_eval.py
 python3 eval/run_circuit_breaker_eval.py
 python3 eval/run_circuit_backoff_eval.py
 python3 eval/run_rate_limit_eval.py
-eval/run_deadline_eval.py
 python3 examples/run_rate_limit_example.py
 python3 eval/run_deadline_eval.py
 python3 examples/run_deadline_example.py
+python3 eval/run_fallback_eval.py
+python3 examples/run_fallback_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -66,9 +68,12 @@ Each run moves through four phases:
    checks the allowlist, circuit breaker, retry cap, loop
    detector, and rate limiter, validates arguments against the
    tool schema, charges the tool call to the budget, runs the
-   handler, and records the result as an observation. Recoverable
-   failures become observations the model can react to instead of
-   crashing the run.
+   handler, and records the result as an observation. When the
+   call fails in a way a substitute tool could serve and a
+   fallback chain is configured, the substitutes are tried in
+   order inside the same step. Recoverable failures become
+   observations the model can react to instead of crashing the
+   run.
 4. **Reflect.** The model reports whether the step made progress.
    Consecutive no-progress reflections trip the no-progress guardrail.
    A reflection can also ask to stop.
@@ -453,6 +458,100 @@ tool, not the task: a burst the task genuinely needed will be
 denied and reported, not made to succeed, which the eval below
 shows in its success column.
 
+## Graceful degradation fallback chains
+
+When a primary tool fails in a way that says nothing about the
+request itself, the model used to have to notice the failure
+observation and pivot to a substitute tool on a later step. That
+pivot costs a model call, depends on the model remembering which
+tools substitute for which, and arrives one step late. A fallback
+chain moves the pivot into the runtime. The caller declares, per
+primary tool, an ordered list of substitutes, and the runtime
+tries them inside the same step until one succeeds or the chain
+runs out.
+
+```python
+from agent_loop_runtime import FallbackPolicy, FallbackStep
+
+loop = AgentLoop(
+    model=model,
+    registry=registry,
+    fallbacks=FallbackPolicy(
+        chains={
+            "search": [
+                FallbackStep(
+                    "cached_search",
+                    argument_map={"term": "query"},
+                    static_arguments={"limit": 5},
+                ),
+                "archive_search",
+            ]
+        }
+    ),
+)
+```
+
+A plain tool name passes the primary arguments through unchanged,
+which suits a substitute with the same schema. A `FallbackStep`
+maps argument names from the primary call and can add static
+arguments; mapped values overlay static defaults. A mapped source
+argument the primary call did not carry fails that attempt with a
+validation error before anything runs, and the chain moves on.
+The shorthand `fallbacks={"search": "cached_search"}` is accepted
+too. Every tool a policy names must be registered before the loop
+is constructed, so a typo fails fast at startup instead of being
+discovered mid-outage. Chains hold at most 8 steps, may not
+repeat a tool, and may not contain the primary itself: a chain
+degrades to a different tool, it does not retry.
+
+Chains trigger on the recoverable kinds where the request was
+fine and a substitute could plausibly serve it: `tool_error`,
+`circuit_open`, `rate_limited`, `deadline_exceeded`, and
+`deadline_overrun`. `trigger_kinds` can narrow that set. Caller
+and configuration errors never trigger. A validation error, an
+unknown tool, or an allowlist denial is deterministic, and
+degrading around it would mask a bug in the request or the
+configuration, so those kinds are rejected as trigger kinds at
+construction. A deadline denial degrading to a cleanup tool is
+the deliberate exception that proves the rule: the cleanup tool
+may spend the reserve the primary could not.
+
+Every fallback attempt goes through the full execution path, not
+a shortcut around it: a fresh deadline slice from the remaining
+budget, the allowlist, circuit breaker, retry cap, loop detector,
+and rate limiter, argument validation, and the token and cost
+charge. A fallback that is itself circuit-open or rate limited
+is skipped by denial, exactly like a primary call, and the chain
+moves on. A budget stop during a fallback charge ends the run,
+and loop detection stops the chain where it stands. The retry
+cap and the blocked-attempts limit on an open circuit are the
+two rescuable fatals: both say the primary tool is not serving,
+which is what a chain exists for, so a fallback success continues
+the run degraded, and the fatal stands when no fallback
+succeeds. Attempts are recorded as executed actions, so a model
+that keeps calling a dead primary and being rescued still trips
+loop detection. The chain buys degraded success, not an
+exemption from the loop controls. Chains are one level deep: a
+fallback tool's own chain does not fire for a call that was
+itself a fallback attempt, so the worst case cost of one step is
+one plus the chain length.
+
+The observation tells the whole story. On a degraded success,
+`ok` is True, `output` is the substitute's output, `tool_name`
+and `served_by` name the substitute, and `fallback_attempts`
+records the primary attempt and every fallback attempt in order,
+with arguments, error kinds, and deadline slices. When the chain
+runs out, the observation reports the last attempt and its error
+summarises every attempt. The primary failure also stays in the
+run's failure list, so an outage is visible even when every step
+was rescued. With no policy configured, observations look exactly
+as they did before, and older checkpoint dicts still load.
+Supply the same policy on resume, as with the deadline policy.
+Replay re-executes the attempt that decided the observation, the
+serving fallback on success or the last attempt on failure, with
+its recorded arguments and slice; earlier attempts are not
+re-run.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -775,6 +874,50 @@ synthetic templates with seeded variation, and the counts are
 exact by construction, so this measures the propagation
 mechanics, not a real model or a real tool.
 
+## Evaluation: fallback chains
+
+`eval/run_fallback_eval.py` runs a deliberately naive scripted
+model through the full loop twice, with a chain from `search` to
+`cached_search` and with no policy. The model calls `search` with
+a fresh query until an observation succeeds or its attempt budget
+runs out, and never pivots on its own, so any success difference
+is the chain rather than model cleverness. The circuit breaker
+and loop detector are disabled to isolate the chain; both still
+apply to fallback attempts in real runs. The primary charges 100
+tokens per call and the degraded fallback 40. The outage family
+has a dead primary and a healthy fallback. The healthy family
+has a working primary. The both-down family has two dead tools.
+The flaky family fails the primary's first few calls, then
+recovers it. Task success is an observation succeeding and the
+run finishing.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Kind | Success policy | Success no policy | Steps policy | Steps no policy | Primary calls policy | Primary calls no policy | Fallback calls policy | Tokens policy | Tokens no policy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| primary_outage | benefit | 1.00 | 0.00 | 2.00 | 5.70 | 1.00 | 4.70 | 1.00 | 310 | 862 |
+| primary_healthy | legitimate | 1.00 | 1.00 | 2.00 | 2.00 | 1.00 | 1.00 | 0.00 | 270 | 270 |
+| both_down | harm | 0.00 | 0.00 | 6.40 | 6.40 | 5.40 | 5.40 | 5.40 | 1190 | 974 |
+| flaky_primary | tradeoff | 1.00 | 1.00 | 2.00 | 3.90 | 1.00 | 2.90 | 1.00 | 310 | 574 |
+
+In the outage family, success is 1.00 with the chain and 0.00
+without, in 2.00 mean steps against 5.70, because the first step
+degrades instead of the model burning its attempt budget on a
+dead tool. The healthy family is untouched: zero fallback calls
+and identical steps and tokens. Read the both-down family
+honestly. Success is 0.00 on both sides and steps are identical,
+but the chain spends 5.40 mean fallback calls and 1190 mean
+tokens against 974, because it tries a substitute inside every
+step when nothing can serve it. A chain cannot manufacture
+success; it converts some failures into degraded successes and
+charges for the attempts either way. The flaky family succeeds
+on both sides, sooner with the chain, 2.00 mean steps against
+3.90, but all 10 answers come from the degraded source and the
+primary recovery is never discovered. The scenarios are
+synthetic templates with seeded variation, and the counts are
+exact by construction, so this measures the degradation
+mechanics, not a real model or a real tool.
+
 ## Project layout
 
 ```
@@ -785,6 +928,7 @@ agent_loop_runtime/
                   propagation policy and slice grants
   guardrails.py   allowlist, retries, circuit breaker, rate
                   limiting, loop and no-progress detection
+  fallbacks.py    graceful degradation fallback chains
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -795,15 +939,18 @@ agent_loop_runtime/
   circuit_backoff_eval.py  seeded cooldown backoff eval
   rate_limit_eval.py       seeded rate limit eval
   deadline_eval.py         seeded deadline propagation eval
+  fallback_eval.py         seeded fallback chain eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
+examples/run_fallback_example.py
 eval/run_eval.py
 eval/run_loop_detection_eval.py
 eval/run_circuit_breaker_eval.py
 eval/run_circuit_backoff_eval.py
 eval/run_rate_limit_eval.py
 eval/run_deadline_eval.py
+eval/run_fallback_eval.py
 tests/            unittest suite, no third-party packages
 ```
 
@@ -839,6 +986,14 @@ tests/            unittest suite, no third-party packages
   burst up to the configured capacity lands at one instant by
   design. Calls that pass the guardrails spend a token even when
   validation or the handler then fails.
+- Fallback chains are declared, not discovered. The runtime does
+  not judge whether a substitute's output is equivalent to the
+  primary's; `served_by` and the attempt record make the
+  degradation visible, and the caller owns the equivalence claim.
+  Chains are one level deep, trigger only on recoverable tool
+  failures, and spend real budget on every attempt, so a chain
+  pointed at tools that share the primary's outage buys cost
+  without success, as the both-down eval family shows.
 - Loop detection is lexical, not semantic. Cosmetic variation,
   reordering, jitter, and small additions to longer arguments are
   caught, but a genuine paraphrase, a synonym swap in a short
