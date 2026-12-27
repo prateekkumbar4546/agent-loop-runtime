@@ -21,6 +21,8 @@ class FailureKind(str, enum.Enum):
     RETRY_EXHAUSTED = "retry_exhausted"
     CIRCUIT_OPEN = "circuit_open"
     RATE_LIMITED = "rate_limited"
+    DEADLINE_EXCEEDED = "deadline_exceeded"
+    DEADLINE_OVERRUN = "deadline_overrun"
     LOOP_DETECTED = "loop_detected"
     NO_PROGRESS = "no_progress"
     BUDGET_STEPS = "budget_steps"
@@ -45,7 +47,12 @@ RETRYABLE_KINDS = frozenset({FailureKind.TOOL_ERROR})
 # limit denial is recoverable the same way: pivot to another tool, or
 # retry once the retry-after interval has passed. Neither is
 # retryable, because repeating the call immediately is denied again
-# without running the handler.
+# without running the handler. A deadline denial is recoverable for
+# a different reason: time only moves one way, so the same call will
+# never fit later, but the model can still finish or run a cleanup
+# tool inside the reserve instead of losing the whole run. A
+# deadline overrun is recoverable the same way, although the handler
+# did run and its output was discarded.
 RECOVERABLE_KINDS = frozenset(
     {
         FailureKind.TOOL_NOT_FOUND,
@@ -54,6 +61,8 @@ RECOVERABLE_KINDS = frozenset(
         FailureKind.TOOL_ERROR,
         FailureKind.CIRCUIT_OPEN,
         FailureKind.RATE_LIMITED,
+        FailureKind.DEADLINE_EXCEEDED,
+        FailureKind.DEADLINE_OVERRUN,
     }
 )
 
@@ -71,6 +80,8 @@ GUARDRAIL_KINDS = frozenset(
         FailureKind.RETRY_EXHAUSTED,
         FailureKind.CIRCUIT_OPEN,
         FailureKind.RATE_LIMITED,
+        FailureKind.DEADLINE_EXCEEDED,
+        FailureKind.DEADLINE_OVERRUN,
         FailureKind.LOOP_DETECTED,
         FailureKind.NO_PROGRESS,
         FailureKind.TOOL_NOT_ALLOWED,
@@ -139,6 +150,56 @@ class RateLimitError(RuntimeFailure):
     def __init__(self, message: str, retry_after_seconds: float = 0.0):
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
+
+
+class DeadlineExceededError(RuntimeFailure):
+    """A tool call denied because no usable deadline slice remains.
+
+    Deliberately not a GuardrailError and not a BudgetExceededError:
+    the run is not over. The handler did not run and no tool tokens
+    or cost were charged, and the cleanup reserve, if any, is still
+    intact for a finish action or a cleanup tool. ``slice_seconds``
+    is the slice that could have been granted, which is below the
+    configured minimum, and ``reserve_seconds`` is the reserve the
+    denial protected.
+    """
+
+    kind = FailureKind.DEADLINE_EXCEEDED
+
+    def __init__(
+        self,
+        message: str,
+        slice_seconds: float = 0.0,
+        reserve_seconds: float = 0.0,
+    ):
+        super().__init__(message)
+        self.slice_seconds = slice_seconds
+        self.reserve_seconds = reserve_seconds
+
+
+class DeadlineOverrunError(RuntimeFailure):
+    """A handler that returned after its deadline slice ran out.
+
+    The handler did run, so its side effects stand, but its output
+    is discarded: accepting a result that arrived past the slice
+    would teach callers that the slice is advisory. The runtime
+    records this kind on the observation instead of raising it
+    through the handler, because a synchronous handler cannot be
+    preempted; cooperative handlers use the propagated
+    ``deadline_seconds`` to stop inside the slice.
+    """
+
+    kind = FailureKind.DEADLINE_OVERRUN
+
+    def __init__(
+        self,
+        message: str,
+        slice_seconds: float = 0.0,
+        elapsed_seconds: float = 0.0,
+    ):
+        super().__init__(message)
+        self.slice_seconds = slice_seconds
+        self.elapsed_seconds = elapsed_seconds
 
 
 class ModelError(RuntimeFailure):

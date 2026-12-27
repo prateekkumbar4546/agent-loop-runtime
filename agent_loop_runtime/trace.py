@@ -138,6 +138,7 @@ DENIED_KINDS = frozenset(
         FailureKind.LOOP_DETECTED.value,
         FailureKind.CIRCUIT_OPEN.value,
         FailureKind.RATE_LIMITED.value,
+        FailureKind.DEADLINE_EXCEEDED.value,
     }
 )
 
@@ -179,7 +180,11 @@ def replay_trace(trace: Trace, registry: ToolRegistry) -> ReplayReport:
                 )
                 continue
             try:
-                actual_output = registry.call(tool_name, copy.deepcopy(arguments))
+                actual_output = registry.call(
+                    tool_name,
+                    copy.deepcopy(arguments),
+                    deadline_seconds=event.payload.get("deadline_seconds"),
+                )
                 actual_ok, actual_kind = True, None
             except Exception as exc:  # replay compares failures too
                 actual_output = None

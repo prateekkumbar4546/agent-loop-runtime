@@ -2,9 +2,9 @@
 
 A small, dependency-free runtime for the plan, act, observe, reflect
 loop, with the controls that make a loop safe to run unattended:
-budgets, guardrails including per-tool circuit breakers and rate
-limits, a failure taxonomy, trace recording with replay, and
-checkpoint and resume.
+budgets with deadline propagation, guardrails including per-tool
+circuit breakers and rate limits, a failure taxonomy, trace
+recording with replay, and checkpoint and resume.
 
 Python 3.10 or newer, standard library only. No network calls. The
 model is an interface you implement; the repo ships a deterministic
@@ -30,7 +30,10 @@ python3 eval/run_loop_detection_eval.py
 python3 eval/run_circuit_breaker_eval.py
 python3 eval/run_circuit_backoff_eval.py
 python3 eval/run_rate_limit_eval.py
+eval/run_deadline_eval.py
 python3 examples/run_rate_limit_example.py
+python3 eval/run_deadline_eval.py
+python3 examples/run_deadline_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -59,11 +62,13 @@ Each run moves through four phases:
 2. **Act.** The model receives the task, the plan, and the full
    history of past actions and observations, and returns either a
    tool action or a finish action with the final answer.
-3. **Observe.** The runtime checks the allowlist, circuit breaker,
-   retry cap, loop detector, and rate limiter, validates arguments
-   against the tool schema, charges the tool call to the budget,
-   runs the handler, and records the result as an observation. Recoverable failures become observations the
-   model can react to instead of crashing the run.
+3. **Observe.** The runtime grants the call a deadline slice,
+   checks the allowlist, circuit breaker, retry cap, loop
+   detector, and rate limiter, validates arguments against the
+   tool schema, charges the tool call to the budget, runs the
+   handler, and records the result as an observation. Recoverable
+   failures become observations the model can react to instead of
+   crashing the run.
 4. **Reflect.** The model reports whether the step made progress.
    Consecutive no-progress reflections trip the no-progress guardrail.
    A reflection can also ask to stop.
@@ -96,6 +101,89 @@ reflection objects. Tools declare `tokens_per_call` and
 `cost_usd_per_call` on their spec. The clock is injectable, which
 keeps time-budget tests deterministic.
 
+### Deadline budget propagation
+
+The time budget used to be discovered at the top of the next loop
+iteration: one slow tool could spend the whole budget, including
+the time needed to finish or clean up, and the next step simply
+failed. Deadline propagation splits the wall-clock budget before
+a call starts. Every tool call is granted a slice of the
+remaining time, and the grant is recorded on the observation as
+`deadline_seconds`.
+
+```python
+from agent_loop_runtime import AgentLoop, Budget, DeadlinePolicy
+
+loop = AgentLoop(
+    model=model,
+    registry=registry,
+    budget=Budget(max_steps=40, max_seconds=60.0),
+    deadline=DeadlinePolicy(
+        cleanup_reserve_seconds=5.0,
+        default_tool_seconds=10.0,
+        tool_seconds={"fetch": 20.0},
+        min_tool_seconds=1.0,
+        cleanup_tools=frozenset({"release_lock"}),
+    ),
+)
+```
+
+Ordinary tools may only spend `max_seconds` minus the cleanup
+reserve, so when usable time runs out there is still time to
+finish, and a tool named in `cleanup_tools` may spend the
+reserve. `default_tool_seconds` and `tool_seconds` cap one
+call's slice, so a single slow tool cannot take the whole usable
+budget in one grant. A call that could only be granted less
+than `min_tool_seconds` is denied before execution with a
+recoverable `deadline_exceeded` observation: the handler does
+not run, no tool tokens or cost are charged, and the reserve is
+still intact. The gate runs before the guardrails, so a denied
+call spends no rate limit token and feeds no loop counter, and
+repeated denials do not stop the run; the step budget bounds a
+model that ignores them. `split_across_remaining_steps=True`
+instead divides the usable remainder by the steps still
+available, so early calls cannot starve later ones, with the
+minimum slice as a floor on the fair share. Cleanup tools are
+exempt from the split. A reserve that leaves no usable time, or
+a cap below the minimum slice, is rejected at construction
+instead of failing every call at runtime.
+
+A handler that can stop early opts in with
+`accepts_deadline=True` on its `ToolSpec` and receives the
+granted slice as a `deadline_seconds` keyword. It is injected by
+the registry, never supplied by the model, and declaring it in
+the argument schema is rejected at registration. Called outside
+a run, the handler receives `None`. A synchronous handler cannot
+be preempted, so a handler that ignores its slice and returns
+late has its output discarded with a recoverable
+`deadline_overrun` observation; its side effects stand, and the
+overrun counts toward the retry cap like any handler failure. A
+handler that raises keeps its own failure kind even if it also
+ran long.
+
+With no policy, each call is granted the whole remainder, which
+still propagates a deadline to cooperative handlers and still
+denies a call that starts after the budget is spent, but
+reserves and caps nothing. The slice is recorded only when a
+policy is configured or the handler is cooperative, so traces
+of deterministic runs stay identical run to run. Supply the
+same policy on resume, as with the budget and guardrails:
+elapsed time carries over in the checkpoint, so a resumed run
+inherits the usable time already spent. Replay does not
+re-execute deadline denials, passes the recorded slice to
+cooperative handlers, and re-runs overrun calls, which report a
+mismatch if they now return inside the slice, because replay
+has no clock to reproduce the original timing.
+
+The limits are deliberate. Propagation is cooperative: the
+runtime cannot stop a handler, a model call, or a reflection
+that runs long, it can only refuse to start the next tool call
+and discard a late result. The reserve protects time, not
+steps or tokens, so a model that burns its step budget on
+denials can still lose the ending. And a minimum slice refuses
+some calls that would have fitted, which the eval below shows
+in its late start family.
+
 ## Tools and schemas
 
 Tools register with a name, a description, and a parameter schema in a
@@ -123,6 +211,12 @@ handler receives a deep copy so it cannot mutate the recorded action.
   at most its burst back to back, then at its refill rate. Denied
   calls do not run the handler or charge the tool cost, and the
   denial names the retry-after interval. Details below.
+- **Deadline propagation.** Each tool call is granted a slice of
+  the remaining wall-clock budget, capped per tool and held back
+  from a cleanup reserve. A call that cannot be granted a
+  minimum slice is denied before execution, and a handler that
+  returns past its slice has its output discarded. Details
+  above, under Budgets.
 - **Loop detection.** The same tool with the same arguments may run
   at most `max_repeated_action` times, judged on canonicalised
   arguments so cosmetic variation does not reset the count. A
@@ -375,7 +469,10 @@ are recoverable but not retryable: the same arguments would fail
 the same way, or the call would be denied again while the circuit
 is open or the bucket is empty. A rate limited call becomes
 viable after its retry-after interval, which is a different
-action in time, not an immediate retry. Budget
+action in time, not an immediate retry. Deadline failures are
+recoverable the same way and never retryable: time only moves
+one way, so the same call will never fit later, but the model
+can finish or run a cleanup tool inside the reserve. Budget
 failures and the fatal guardrail failures end the run by design.
 Callers branch on the kind instead of matching message text.
 
@@ -385,9 +482,9 @@ Every phase transition is recorded as a JSON-serializable trace event.
 `Trace.save` and `Trace.load` persist a run. `replay_trace(trace,
 registry)` re-executes the recorded tool actions against a fresh
 registry and compares each new observation with the recorded one,
-including matching failure kinds for failed calls. Calls a guardrail
-denied before execution (allowlist, loop detection, open circuit,
-rate limit) are not re-executed during replay either, so replay
+including matching failure kinds for failed calls. Calls denied
+before execution (allowlist, loop detection, open circuit,
+rate limit, deadline) are not re-executed during replay either, so replay
 cannot produce side effects the original run prevented. Replay never calls a model. It answers a narrower question: do the tools still behave
 the way the trace says they did? That catches tool changes and
 non-determinism after the fact. For stateful tools, build the replay
@@ -399,7 +496,9 @@ Pass `checkpoint_path` to `run` and the runtime writes an atomic JSON
 checkpoint after every step and at the end of the run. Pass
 `resume_from` with that path to continue: plan, history, usage,
 guardrail state (including circuit and token bucket state),
-failures, and trace are restored. Usage carries
+failures, and trace are restored, and elapsed time carries over
+so deadline slices on the resumed run reflect usable time
+already spent. Usage carries
 over, so the resumed budget must cover the whole run, not just the
 remaining part. Elapsed time from the earlier segment counts against
 the time budget. Stateful tool state is the caller's responsibility:
@@ -631,13 +730,59 @@ templates with seeded variation, and the counts are exact by
 construction, so this measures the limiter mechanics, not a real
 model or a real downstream quota.
 
+## Evaluation: deadline propagation
+
+`eval/run_deadline_eval.py` runs scripted caller shapes through
+the full loop twice on the same scripted clock, with a policy
+(10s budget, 2s cleanup reserve, 3s per-call cap, 0.5s minimum
+slice, cleanup may spend the reserve) and with no policy, where
+each call is granted the whole remainder. Time is scripted,
+never slept through. The slow tool family calls a handler that
+ignores its deadline for about 4 seconds and reacts to overruns
+by cleaning up and finishing; task success is cleanup
+succeeding and the run finishing. The cooperative family does
+as much of a 4 second job as each slice allows until 8 seconds
+of work are done. The short call family makes half-second
+calls. The late start family spends 7.6 to 7.9 seconds before
+its first call. Reflections always report progress, so the
+no-progress guardrail stays out of the comparison.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Kind | Success policy | Success no policy | Work calls policy | Work calls no policy | Denials policy | Overruns policy | Mean steps policy | Mean steps no policy |
+|---|---|---|---|---|---|---|---|---|---|
+| slow_tool_reserve | harm | 1.00 | 0.00 | 2.00 | 3.00 | 0 | 20 | 4.00 | 3.00 |
+| cooperative_work | tradeoff | 1.00 | 1.00 | 3.00 | 2.00 | 0 | 0 | 4.00 | 3.00 |
+| short_calls | legit | 1.00 | 1.00 | 5.90 | 5.90 | 0 | 0 | 6.90 | 6.90 |
+| late_start_min_slice | tradeoff | 0.00 | 1.00 | 0.00 | 1.00 | 10 | 0 | 2.00 | 2.00 |
+
+In the slow tool family, cleanup and finish success is 1.00
+with the policy and 0.00 without: the cap turns the first two
+calls into overruns, the model cleans up inside the reserve,
+and the run ends on purpose. Read the cost honestly. Mean work
+successes are 0.00 with the policy against 2.00 without,
+because output that arrives past its slice is discarded, and
+the policy side spends an extra mean step. The policy protects
+the ending, not the work. Cooperative work succeeds on both
+sides and costs 3.00 mean calls with the cap against 2.00
+without, because no call may take more than 3 seconds of slice.
+Short calls are untouched, with zero denials and identical
+steps. The late start family is the refusal price: success is
+0.00 with the policy against 1.00 without, with 10 denials and
+zero handler calls, because a call that would have fitted in
+the reserve is denied to protect it. The scenarios are
+synthetic templates with seeded variation, and the counts are
+exact by construction, so this measures the propagation
+mechanics, not a real model or a real tool.
+
 ## Project layout
 
 ```
 agent_loop_runtime/
   runtime.py      loop, stopping criteria, checkpoint and resume
   tools.py        tool registry and schema validation
-  budgets.py      step, token, cost, and time budgets
+  budgets.py      step, token, cost, and time budgets, deadline
+                  propagation policy and slice grants
   guardrails.py   allowlist, retries, circuit breaker, rate
                   limiting, loop and no-progress detection
   errors.py       failure taxonomy
@@ -649,13 +794,16 @@ agent_loop_runtime/
   circuit_breaker_eval.py  seeded circuit breaker eval
   circuit_backoff_eval.py  seeded cooldown backoff eval
   rate_limit_eval.py       seeded rate limit eval
+  deadline_eval.py         seeded deadline propagation eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
+examples/run_deadline_example.py
 eval/run_eval.py
 eval/run_loop_detection_eval.py
 eval/run_circuit_breaker_eval.py
 eval/run_circuit_backoff_eval.py
 eval/run_rate_limit_eval.py
+eval/run_deadline_eval.py
 tests/            unittest suite, no third-party packages
 ```
 
@@ -675,6 +823,15 @@ tests/            unittest suite, no third-party packages
   slower the longer the outage lasts, up to the configured cap; the
   schedule has no jitter, so many runs started together against the
   same tool probe in step unless their base cooldowns differ.
+- Deadline propagation is cooperative. A synchronous handler,
+  model call, or reflection cannot be preempted, so the runtime
+  can only refuse to start the next tool call and discard a
+  result that returns past its slice; side effects of an overrun
+  handler stand. The cleanup reserve protects wall-clock time
+  only, not steps or tokens, and a minimum slice refuses some
+  calls that would have fitted inside the reserve. Replay has
+  no clock, so a recorded overrun that now returns inside its
+  slice reports a mismatch instead of reproducing the timing.
 - Rate limiting is per run and per process, with no shared bucket
   across runs or machines, and the runtime never sleeps to wait
   out a retry-after interval. A model that ignores denials burns

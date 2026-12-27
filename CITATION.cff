@@ -4,13 +4,14 @@ title: "agent-loop-runtime: a plan, act, observe, reflect loop runtime with budg
 type: software
 authors:
   - name: "agent-loop-runtime contributors"
-version: 0.5.0
+version: 0.6.0
 date-released: 2026-12-26
 license: MIT
 keywords:
   - agent loop
   - guardrails
   - rate limiting
+  - deadline propagation
   - budgets
   - trace replay
   - checkpointing
@@ -18,9 +19,10 @@ keywords:
 abstract: >-
   A dependency-free Python runtime for the plan, act, observe, reflect
   loop. It provides a tool registry with schema validation, step,
-  token, cost, and time budgets, allowlist, retry, circuit-breaker,
-  rate-limit, loop-detection, and no-progress guardrails, a failure
-  taxonomy, trace recording with replay, and checkpoint and resume. Deterministic mock examples and a
+  token, cost, and time budgets with deadline propagation, allowlist,
+  retry, circuit-breaker, rate-limit, loop-detection, and no-progress
+  guardrails, a failure taxonomy, trace recording with replay, and
+  checkpoint and resume. Deterministic mock examples and a
   seeded evaluation compare the full loop against a single-shot
   baseline on data cleaning, research synthesis, and ticket triage
   tasks.

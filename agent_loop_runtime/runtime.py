@@ -19,8 +19,8 @@ Stopping criteria, in the order they can fire:
 3. The model reflection asks to stop.
 4. A guardrail fires (loop, no progress, retry cap, repeated
    attempts against an open circuit; allowlist, single circuit,
-   and rate limit denials are recoverable and do not stop the run
-   by themselves).
+   rate limit, and deadline denials are recoverable and do not
+   stop the run by themselves).
 5. A budget cap is hit (steps, tokens, cost, time).
 6. The model raises, classified as MODEL_ERROR.
 """
@@ -36,10 +36,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .budgets import Budget, BudgetTracker, Usage
+from .budgets import Budget, BudgetTracker, DeadlinePolicy, Usage
 from .errors import (
     BudgetExceededError,
     CheckpointError,
+    DeadlineExceededError,
     FailureKind,
     FailureRecord,
     GuardrailError,
@@ -133,6 +134,11 @@ class Observation:
     error: str | None = None
     error_kind: str | None = None
     truncated: bool = False
+    # Slice granted to this call by deadline propagation. On a
+    # deadline denial it is the smaller slice that could have
+    # been granted; None when no slice was computed, for example
+    # an unknown tool or an older checkpoint.
+    deadline_seconds: float | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -292,6 +298,7 @@ class AgentLoop:
         registry: ToolRegistry,
         budget: Budget | None = None,
         guardrails: GuardrailConfig | None = None,
+        deadline: DeadlinePolicy | None = None,
         success_predicate: Callable[[list[HistoryEntry]], bool] | None = None,
         time_fn: Callable[[], float] = time.monotonic,
     ):
@@ -299,6 +306,12 @@ class AgentLoop:
         self.registry = registry
         self.budget = budget if budget is not None else Budget()
         self.guardrail_config = guardrails if guardrails is not None else GuardrailConfig()
+        self.deadline_policy = deadline if deadline is not None else DeadlinePolicy()
+        if self.deadline_policy.cleanup_reserve_seconds >= self.budget.max_seconds:
+            raise ValueError(
+                "cleanup_reserve_seconds must be smaller than "
+                "budget max_seconds, or no ordinary tool could ever run"
+            )
         self.success_predicate = success_predicate
         # One injectable clock drives both the time budget and
         # token bucket refill, so a scripted clock makes both
@@ -419,7 +432,13 @@ class AgentLoop:
                 break
 
             observation, fatal = self._execute(
-                action, step, tracker, guardrails, failures
+                action, step, tracker, guardrails, failures, started
+            )
+            # Time spent inside the handler counts now, not at the
+            # next loop top, so checkpoints and deadline slices on
+            # a resumed run see the true elapsed time.
+            tracker.usage.elapsed_seconds = max(
+                tracker.usage.elapsed_seconds, self.time_fn() - started
             )
             trace.record("observe", step, observation.to_dict())
             history.append(HistoryEntry(step=step, action=action, observation=observation))
@@ -499,17 +518,64 @@ class AgentLoop:
         tracker: BudgetTracker,
         guardrails: Guardrails,
         failures: list[FailureRecord],
+        started: float,
     ) -> tuple[Observation, StopReason | None]:
         """Run one tool action. Returns (observation, fatal stop or None).
 
         Recoverable failures (unknown tool, allowlist, circuit denial,
-        rate limit denial, validation, tool error) become observations
-        the model can react to. Circuit and rate limit denials happen
-        before the tool charge, so a blocked call costs a step and the
-        model call but no tool tokens or cost, and the handler never
-        runs. Guardrail and budget failures are fatal to the run.
+        rate limit denial, deadline denial, validation, tool error,
+        deadline overrun) become observations the model can react to.
+        The deadline gate runs before the guardrails, so a call denied
+        for time spends no rate limit token and feeds no loop counter,
+        and circuit, rate limit, and deadline denials happen before
+        the tool charge, so a blocked call costs a step and the model
+        call but no tool tokens or cost, and the handler never runs.
+        Guardrail and budget failures are fatal to the run.
         """
         tool_name = action.tool_name or ""
+        try:
+            spec = self.registry.get(tool_name)
+        except Exception:
+            spec = None
+
+        granted = None
+        if spec is not None:
+            remaining_steps = self.budget.max_steps - tracker.usage.steps + 1
+            try:
+                granted = tracker.deadline_slice(
+                    self.deadline_policy,
+                    tool_name,
+                    self.time_fn() - started,
+                    remaining_steps=remaining_steps,
+                )
+            except DeadlineExceededError as exc:
+                failures.append(
+                    make_failure_record(exc.kind, str(exc), step, tool_name)
+                )
+                return (
+                    Observation(
+                        tool_name,
+                        False,
+                        error=str(exc),
+                        error_kind=exc.kind.value,
+                        deadline_seconds=exc.slice_seconds,
+                    ),
+                    None,
+                )
+        slice_seconds = granted.seconds if granted is not None else None
+        # Record the slice only when it carries information: a
+        # configured policy, or a cooperative handler that received
+        # it. Under the default policy the slice is just the wall
+        # clock remainder, and recording it would make traces of
+        # deterministic runs differ run to run.
+        recorded_slice = slice_seconds
+        if (
+            spec is not None
+            and not spec.accepts_deadline
+            and self.deadline_policy == DeadlinePolicy()
+        ):
+            recorded_slice = None
+
         try:
             fingerprint = guardrails.check_before_action(tool_name, action.arguments)
         except GuardrailError as exc:
@@ -517,26 +583,36 @@ class AgentLoop:
                 make_failure_record(exc.kind, str(exc), step, tool_name)
             )
             return (
-                Observation(tool_name, False, error=str(exc), error_kind=exc.kind.value),
+                Observation(
+                    tool_name, False, error=str(exc),
+                    error_kind=exc.kind.value, deadline_seconds=recorded_slice,
+                ),
                 StopReason.GUARDRAIL,
             )
         except Exception as exc:  # allowlist, circuit, or rate denial
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
             return (
-                Observation(tool_name, False, error=str(exc), error_kind=kind.value),
+                Observation(
+                    tool_name, False, error=str(exc),
+                    error_kind=kind.value, deadline_seconds=recorded_slice,
+                ),
                 None,
             )
 
         try:
-            spec = self.registry.get(tool_name)
+            if spec is None:
+                spec = self.registry.get(tool_name)
             tracker.charge(
                 tokens=spec.tokens_per_call, cost_usd=spec.cost_usd_per_call
             )
         except BudgetExceededError as exc:
             failures.append(make_failure_record(exc.kind, str(exc), step, tool_name))
             return (
-                Observation(tool_name, False, error=str(exc), error_kind=exc.kind.value),
+                Observation(
+                    tool_name, False, error=str(exc),
+                    error_kind=exc.kind.value, deadline_seconds=recorded_slice,
+                ),
                 StopReason.BUDGET,
             )
         except Exception as exc:  # unknown tool: recoverable
@@ -551,8 +627,11 @@ class AgentLoop:
                 None,
             )
 
+        call_started = self.time_fn()
         try:
-            output = self.registry.call(tool_name, action.arguments)
+            output = self.registry.call(
+                tool_name, action.arguments, deadline_seconds=slice_seconds
+            )
         except Exception as exc:
             kind = classify_exception(exc)
             failures.append(make_failure_record(kind, str(exc), step, tool_name))
@@ -560,27 +639,31 @@ class AgentLoop:
                 fingerprint, ok=False, tool_name=tool_name,
                 arguments=action.arguments, failure_kind=kind.value,
             )
-            # Retry cap is enforced here, right after the failure that
-            # crosses it, so a model cannot burn extra steps first.
-            failed = guardrails.state.failed_action_counts.get(fingerprint, 0)
-            if failed > guardrails.config.max_retries:
-                message = (
-                    f"retry cap exceeded for {tool_name}: {failed} failed attempts"
-                )
-                failures.append(
-                    make_failure_record(
-                        FailureKind.RETRY_EXHAUSTED, message, step, tool_name
-                    )
-                )
-                return (
-                    Observation(
-                        tool_name, False, error=str(exc), error_kind=kind.value
-                    ),
-                    StopReason.GUARDRAIL,
-                )
-            return (
-                Observation(tool_name, False, error=str(exc), error_kind=kind.value),
-                None,
+            return self._failed_observation(
+                tool_name, str(exc), kind, fingerprint, guardrails,
+                failures, step, recorded_slice,
+            )
+
+        duration = self.time_fn() - call_started
+        if slice_seconds is not None and duration > slice_seconds + 1e-9:
+            # The handler cannot be preempted, so its side effects
+            # stand, but the late output is discarded. Accepting it
+            # would make the granted slice advisory. Cooperative
+            # handlers read deadline_seconds and stop inside it.
+            kind = FailureKind.DEADLINE_OVERRUN
+            message = (
+                f"deadline overrun for {tool_name}: handler took "
+                f"{duration:.3f}s, slice was {slice_seconds:.3f}s, "
+                "output discarded"
+            )
+            failures.append(make_failure_record(kind, message, step, tool_name))
+            guardrails.record_action(
+                fingerprint, ok=False, tool_name=tool_name,
+                arguments=action.arguments, failure_kind=kind.value,
+            )
+            return self._failed_observation(
+                tool_name, message, kind, fingerprint, guardrails,
+                failures, step, recorded_slice,
             )
 
         guardrails.record_action(
@@ -597,7 +680,41 @@ class AgentLoop:
             except (TypeError, ValueError):
                 output = str(output)
                 output, truncated = guardrails.truncate_observation(output)
-        return Observation(tool_name, True, output=output, truncated=truncated), None
+        return (
+            Observation(
+                tool_name, True, output=output, truncated=truncated,
+                deadline_seconds=recorded_slice,
+            ),
+            None,
+        )
+
+    def _failed_observation(
+        self, tool_name, message, kind, fingerprint, guardrails,
+        failures, step, slice_seconds,
+    ) -> tuple[Observation, StopReason | None]:
+        """Observation for a handler failure, with the retry cap.
+
+        The cap is enforced here, right after the failure that
+        crosses it, so a model cannot burn extra steps first. A
+        deadline overrun counts toward it like any handler failure:
+        repeating a call that cannot fit its slice is a retry loop.
+        """
+        observation = Observation(
+            tool_name, False, error=message, error_kind=kind.value,
+            deadline_seconds=slice_seconds,
+        )
+        failed = guardrails.state.failed_action_counts.get(fingerprint, 0)
+        if failed > guardrails.config.max_retries:
+            cap_message = (
+                f"retry cap exceeded for {tool_name}: {failed} failed attempts"
+            )
+            failures.append(
+                make_failure_record(
+                    FailureKind.RETRY_EXHAUSTED, cap_message, step, tool_name
+                )
+            )
+            return observation, StopReason.GUARDRAIL
+        return observation, None
 
     def _save_checkpoint(
         self, path, task, plan, history, tracker, guardrails, failures, trace

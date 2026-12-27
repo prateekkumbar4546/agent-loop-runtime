@@ -1,6 +1,6 @@
 """Agent loop runtime: plan, act, observe, reflect, with guardrails."""
 
-from .budgets import Budget, BudgetTracker, Usage
+from .budgets import Budget, BudgetTracker, DeadlinePolicy, DeadlineSlice, Usage
 from .errors import (
     FailureKind,
     FailureRecord,
@@ -8,6 +8,8 @@ from .errors import (
     BudgetExceededError,
     CheckpointError,
     CircuitOpenError,
+    DeadlineExceededError,
+    DeadlineOverrunError,
     RateLimitError,
     ToolNotAllowedError,
     ToolNotFoundError,
@@ -37,7 +39,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "Action",
@@ -48,6 +50,10 @@ __all__ = [
     "Checkpoint",
     "CheckpointError",
     "CircuitOpenError",
+    "DeadlineExceededError",
+    "DeadlineOverrunError",
+    "DeadlinePolicy",
+    "DeadlineSlice",
     "DeterministicMockModel",
     "FailureKind",
     "FailureRecord",

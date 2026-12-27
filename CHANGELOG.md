@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.6.0 - 2026-12-26
+
+Deadline budget propagation. The time budget was discovered at
+the top of the next loop iteration, so one slow tool could
+spend the whole budget, including the time needed to finish or
+clean up, and the next step simply failed.
+
+- New `DeadlinePolicy` on `AgentLoop`: every tool call is
+  granted a slice of the remaining wall-clock budget before it
+  starts, recorded on the observation as `deadline_seconds`.
+  Ordinary tools may only spend `max_seconds` minus
+  `cleanup_reserve_seconds`; tools named in `cleanup_tools` may
+  spend the reserve. `default_tool_seconds` and `tool_seconds`
+  cap one call's slice, `min_tool_seconds` is the smallest
+  slice worth starting, and `split_across_remaining_steps`
+  divides the usable remainder by the steps still available,
+  with the minimum slice as a floor on the fair share. A
+  reserve that leaves no usable time, or a cap below the
+  minimum slice, is rejected at construction.
+- A call that cannot be granted the minimum slice is denied
+  before execution with a recoverable `deadline_exceeded`
+  observation: the handler does not run, no tool tokens or cost
+  are charged, and the reserve stays intact for a finish action
+  or a cleanup tool. The gate runs before the guardrails, so a
+  denied call spends no rate limit token and feeds no loop
+  counter. Repeated denials do not stop the run; the step
+  budget bounds a model that ignores them.
+- Cooperative handlers opt in with `accepts_deadline=True` on
+  `ToolSpec` and receive the granted slice as a
+  `deadline_seconds` keyword, injected by the registry and
+  rejected if declared in the argument schema. A handler that
+  returns past its slice has its output discarded with a
+  recoverable `deadline_overrun` observation; its side effects
+  stand, the overrun counts toward the retry cap, and a handler
+  that raises keeps its own failure kind. With no policy, each
+  call is granted the whole remainder, which still propagates a
+  deadline and denies a call that starts after the budget is
+  spent. The slice is recorded only when a policy is configured
+  or the handler is cooperative, so deterministic traces stay
+  identical run to run.
+- New `FailureKind.DEADLINE_EXCEEDED` and
+  `FailureKind.DEADLINE_OVERRUN` (both recoverable, neither
+  retryable), `DeadlineExceededError`, `DeadlineOverrunError`,
+  and exported `DeadlinePolicy` and `DeadlineSlice`.
+  `BudgetTracker.deadline_slice` computes grants directly.
+  Elapsed time is now recorded after each tool call, so
+  checkpoints carry true elapsed time and a resumed run
+  inherits the usable time already spent; supply the same
+  policy on resume. Checkpoint format version is unchanged and
+  older observation dicts still load. Replay does not
+  re-execute deadline denials, passes the recorded slice to
+  cooperative handlers, and re-runs overrun calls, which
+  mismatch if they now return inside the slice.
+- New example, `examples/run_deadline_example.py`, and seeded
+  eval, `eval/run_deadline_eval.py` (seed 42, 10 scenarios per
+  family, 10s budget, 2s reserve, 3s cap, 0.5s minimum slice,
+  synthetic templates): a slow tool that ignores its deadline
+  reached cleanup and finish in 1.00 of scenarios with the
+  policy and 0.00 without, at mean work successes of 0.00
+  against 2.00 because late output is discarded. Cooperative
+  work succeeded on both sides at 3.00 mean calls with the cap
+  against 2.00 without, short calls saw zero denials, and a
+  late start below the minimum slice was refused in all 10
+  scenarios, success 0.00 against 1.00 without the policy.
+- Test suite grows from 143 to 178 tests.
+
 ## 0.5.0 - 2026-12-26
 
 Per-tool rate limiting. A healthy tool with a downstream quota or

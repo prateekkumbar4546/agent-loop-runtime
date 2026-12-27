@@ -117,6 +117,11 @@ class ToolSpec:
     handler: Callable[..., Any]
     tokens_per_call: int = 0
     cost_usd_per_call: float = 0.0
+    # Cooperative deadline: the handler takes a deadline_seconds
+    # keyword with the slice granted to this call, or None when
+    # called outside a run. It is injected by the registry, never
+    # supplied by the model, so it stays out of the schema.
+    accepts_deadline: bool = False
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.replace("_", "").isalnum():
@@ -126,6 +131,13 @@ class ToolSpec:
         _check_schema(self.parameters, self.name)
         if self.tokens_per_call < 0 or self.cost_usd_per_call < 0:
             raise ValueError("tool charges must be non-negative")
+        if self.accepts_deadline and "deadline_seconds" in self.parameters.get(
+            "properties", {}
+        ):
+            raise ValueError(
+                "deadline_seconds is injected by the runtime and must "
+                "not be a model-supplied argument"
+            )
 
     def public_schema(self) -> dict:
         """Schema view safe to show a model: no handler, no charges."""
@@ -153,6 +165,7 @@ class ToolRegistry:
         parameters: dict,
         tokens_per_call: int = 0,
         cost_usd_per_call: float = 0.0,
+        accepts_deadline: bool = False,
     ) -> Callable:
         """Decorator form of register()."""
 
@@ -165,6 +178,7 @@ class ToolRegistry:
                     handler=func,
                     tokens_per_call=tokens_per_call,
                     cost_usd_per_call=cost_usd_per_call,
+                    accepts_deadline=accepts_deadline,
                 )
             )
             return func
@@ -183,15 +197,26 @@ class ToolRegistry:
     def schemas(self) -> list[dict]:
         return [self._tools[name].public_schema() for name in self.names()]
 
-    def call(self, name: str, arguments: dict | None = None) -> Any:
+    def call(
+        self,
+        name: str,
+        arguments: dict | None = None,
+        deadline_seconds: float | None = None,
+    ) -> Any:
         """Validate arguments, then run the handler.
 
         Handler exceptions propagate unchanged; the runtime classifies
-        them through the failure taxonomy.
+        them through the failure taxonomy. A spec with
+        ``accepts_deadline`` also receives ``deadline_seconds``: the
+        slice granted to this call inside a run, or None when called
+        directly or replayed from a trace that recorded no slice.
         """
         spec = self.get(name)
         args = {} if arguments is None else arguments
         if not isinstance(args, dict):
             raise ToolValidationError("arguments must be an object")
         validate_value(args, spec.parameters)
-        return spec.handler(**copy.deepcopy(args))
+        handler_args = copy.deepcopy(args)
+        if spec.accepts_deadline:
+            handler_args["deadline_seconds"] = deadline_seconds
+        return spec.handler(**handler_args)
