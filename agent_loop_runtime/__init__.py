@@ -78,6 +78,16 @@ from .speculative import (
     SpeculativeConfig,
     SpeculativePlanner,
 )
+from .prefix_reuse import (
+    PlannedReuseRequest,
+    PrefixReuseContract,
+    PrefixReusePlan,
+    PrefixReusePlanner,
+    ReusePolicyChoice,
+    ReuseReport,
+    ReuseRequest,
+    ReuseSegment,
+)
 from .preemption import (
     PlannedSequence,
     PolicyChoice,
@@ -103,7 +113,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 __all__ = [
     "Action",
@@ -198,4 +208,12 @@ __all__ = [
     "PlannedAdapterRequest",
     "SwapPolicyChoice",
     "SwapReport",
+    "PlannedReuseRequest",
+    "PrefixReuseContract",
+    "PrefixReusePlan",
+    "PrefixReusePlanner",
+    "ReusePolicyChoice",
+    "ReuseReport",
+    "ReuseRequest",
+    "ReuseSegment",
 ]

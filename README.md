@@ -7,8 +7,9 @@ chains, prompt prefix cache planning with reuse and cost
 accounting, KV cache capacity and admission planning,
 speculative decoding acceptance contracts, chunked
 prefill scheduling with latency contracts, KV cache
-preemption recovery contracts, and LoRA adapter swap
-contracts for inference serving, guardrails including per-tool circuit breakers and
+preemption recovery contracts, LoRA adapter swap
+contracts, and prefix KV cache reuse safety contracts for
+inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -53,6 +54,8 @@ python3 eval/run_preemption_eval.py
 python3 examples/run_preemption_example.py
 python3 eval/run_adapter_swap_eval.py
 python3 examples/run_adapter_swap_example.py
+python3 eval/run_prefix_reuse_eval.py
+python3 examples/run_prefix_reuse_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1122,6 +1125,95 @@ rather than a queue under sustained load. Read the numbers as
 a comparison between residency policies under one stated
 model and as a deployment gate, not as a latency prediction.
 
+## Prefix KV cache reuse safety contracts
+
+Prefix cache planning prices how much reuse an ordering gets.
+It does not ask whether a given reuse was allowed. In a shared
+serving cache that question has three sharp edges: a private
+segment cached under a slot name another tenant also uses can
+be served across the tenant boundary, a segment whose content
+was revised can keep serving the old key-value state under the
+same slot name, and a block kept past its stated lifetime can
+be reused long after the caller meant it to expire. Each one
+looks like a cache hit in a hit-rate dashboard.
+`PrefixReusePlanner` audits reuse identity policies against
+those faults before deployment. It is accounting, not serving:
+no model, no GPU, and no network. Each request is ordered
+segments with a slot key, a token count, a scope (`public`
+segments may cross tenants, `private` segments may not), and
+a content version that changes when the content changes.
+
+```python
+from agent_loop_runtime import (
+    PrefixReuseContract, PrefixReusePlanner,
+    ReuseRequest, ReuseSegment,
+)
+
+planner = PrefixReusePlanner(
+    capacity_blocks=512, block_tokens=16, ttl_seconds=3600.0)
+requests = [
+    ReuseRequest(
+        f"req-{i}", f"tenant-{i % 8}", float(i),
+        (ReuseSegment("system", 512),
+         ReuseSegment("account", 256, "private")))
+    for i in range(120)]
+contract = PrefixReuseContract(
+    max_fault_blocks=0, min_reuse_rate=0.40)
+for policy in ("naive", "tenant", "versioned", "guarded"):
+    plan = planner.plan(requests, policy=policy)
+    print(policy, round(plan.reuse_rate, 3), plan.fault_blocks,
+          contract.check(plan).passed)
+# naive 0.992 1680 False
+# tenant 0.933 0 True
+# versioned 0.972 0 True
+# guarded 0.972 0 True
+print(planner.choose_policy(requests, contract=contract).policy)
+# versioned
+```
+
+Four policies share one simulation. `naive` identifies a block
+by slot key and block index only, and gets the most reuse plus
+every fault in the workload. `tenant` adds the tenant, so
+private segments stop crossing tenants, but a version bump
+still serves stale state and public segments stop being
+shared. `versioned` adds the content version, scopes private
+segments to their tenant, and lets public segments share, so
+stale and cross-tenant reuse are gone while expired reuse is
+unchecked. `guarded` adds the caller time-to-live: an older
+block is a miss, is removed, and is counted as an expiration,
+so request gaps wider than the lifetime cost all reuse and
+the plan says so. Reuse is block aligned and segment aligned,
+a segment tail that does not fill a block always computes,
+and the first block that cannot be reused ends reuse for the
+request. Eviction is least recently used over blocks and is
+attributed to the tenant that wrote the evicted block, next to
+the reuse each tenant actually got, so a tenant flooding the
+cache is visible in the accounting. Block age runs from the
+write; reuse does not refresh it. A reused block can carry
+several fault kinds at once, and the counters split them.
+
+`PrefixReuseContract` states caller bounds on fault blocks,
+reuse rate, and evictions per requested block, and names every
+bound that broke. A contract with no bounds is rejected,
+because a gate that cannot fail is decoration. `choose_policy`
+plans candidate policies, keeps those passing the contract
+when one is given, and picks the highest reuse rate, breaking
+ties toward fewer evictions and then the earlier candidate.
+When none pass it returns no policy at all, with every
+candidate scored.
+
+The limits are plain. Slot keys and versions are caller
+labels, not content hashes, so the audit is only as honest as
+the labels: content changed without a version bump is
+invisible here exactly as it is in a real cache keyed the same
+way. Segment-aligned blocks undercount reuse a tokenizer-level
+cache would find across segment boundaries. Arrivals are a
+fixed list, eviction is one stated policy, and nothing models
+copy-on-write sharing, reference counts, or a block being
+pinned by a running sequence. Read the numbers as a comparison
+between identity policies under one stated model and as a
+deployment gate, not as a hit-rate prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -1762,6 +1854,48 @@ passes, which is the safety property: pinning is a bet, and
 the contract prices losing it. Nothing ran on a GPU, and the
 module says so.
 
+## Evaluation: prefix KV cache reuse safety
+
+`eval/run_prefix_reuse_eval.py` plans each seeded workload
+under naive, tenant, versioned, and guarded block identity.
+Shapes are scenario inputs with seeded jitter, not
+measurements: 16 token blocks, a 512 block cache, and a one
+hour block lifetime, so each family isolates one fault. The
+expiry family shortens the lifetime to 60 seconds against
+roughly 90 second request gaps, and the pressure family
+shrinks the cache to 64 blocks against twelve rotating
+prefixes. The contract allows zero fault blocks and requires
+at least 0.40 reuse rate.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Reuse naive | Reuse tenant | Reuse versioned | Reuse guarded | Faults naive | Faults tenant | Faults versioned | Faults guarded | Pass guarded | Chosen pass |
+|---|---|---|---|---|---|---|---|---|---|---|
+| shared_public | 0.980 | 0.933 | 0.980 | 0.980 | 0.0 | 0.0 | 0.0 | 0.0 | 1.00 | 1.00 |
+| private_collision | 0.992 | 0.933 | 0.963 | 0.963 | 1680.0 | 0.0 | 0.0 | 0.0 | 1.00 | 1.00 |
+| version_bump | 0.992 | 0.967 | 0.983 | 0.983 | 1920.0 | 1920.0 | 0.0 | 0.0 | 1.00 | 1.00 |
+| ttl_expiry | 0.975 | 0.975 | 0.975 | 0.000 | 1404.0 | 1404.0 | 1404.0 | 0.0 | 0.00 | 0.00 |
+| capacity_pressure | 0.000 | 0.000 | 0.000 | 0.000 | 0.0 | 0.0 | 0.0 | 0.0 | 0.00 | 0.00 |
+
+Read the harm rows first. Where every tenant uses the same
+private slot name, naive identity has the best reuse rate on
+the row, 0.992, and 1,680 of its reused blocks are another
+tenant state; the contract refuses it, and versioned identity
+keeps 0.963 reuse with zero faults by sharing the public
+segment and scoping the private one, where blanket tenant
+isolation drops to 0.933 for re-paying the public segment per
+tenant. A version bump halfway through the window leaves
+naive and tenant identity serving 1,920 stale blocks while
+still reporting 0.992 and 0.967 reuse, which is the dashboard
+failure this module exists to catch. The expiry family is the
+guarded policy honest cost: gaps wider than the lifetime mean
+zero reuse and no policy passes, because every policy that
+reuses is reusing expired state, 1,404 fault blocks each.
+Capacity pressure faults nobody and reuses nothing under any
+policy, with about 3,780 evictions per scenario, so the gate
+refuses the deployment shape rather than blaming an identity
+policy. Nothing ran on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -1786,6 +1920,9 @@ agent_loop_runtime/
                   anti-thrash resume guard
   adapter_swap.py LoRA adapter swap contracts, residency
                   policies, second-touch admission, pinning
+  prefix_reuse.py prefix KV cache reuse safety contracts,
+                  tenant isolation, stale and expired reuse,
+                  eviction attribution
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -1803,6 +1940,7 @@ agent_loop_runtime/
   chunked_prefill_eval.py  seeded chunked prefill eval
   preemption_eval.py  seeded preemption recovery eval
   adapter_swap_eval.py seeded adapter swap eval
+  prefix_reuse_eval.py seeded prefix reuse safety eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -1825,11 +1963,19 @@ eval/run_preemption_eval.py
 examples/run_preemption_example.py
 eval/run_adapter_swap_eval.py
 examples/run_adapter_swap_example.py
+eval/run_prefix_reuse_eval.py
+examples/run_prefix_reuse_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Prefix reuse safety planning is accounting under stated
+  caller labels, not a serving measurement. Slot keys and
+  versions are only as honest as the caller, segment-aligned
+  blocks undercount tokenizer-level reuse across segment
+  boundaries, and copy-on-write sharing, reference counts, and
+  blocks pinned by running sequences are not modelled.
 - Adapter swap planning is arithmetic under a stated serial
   server model, not a serving measurement. Continuous
   batching and overlapping loads are not modelled, adapter

@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.14.0 - 2026-12-28
+
+Prefix KV cache reuse safety contracts. Prefix planning
+priced how much reuse an ordering gets, but not whether a
+given reuse was allowed: in a shared cache a private segment
+under a slot name another tenant also uses can be served
+across the tenant boundary, revised content can keep serving
+old key-value state under the same slot, and a block past its
+stated lifetime can be reused as if fresh. Each looks like a
+hit in a hit-rate dashboard.
+
+- New `PrefixReusePlanner`, `ReuseSegment`, `ReuseRequest`,
+  and `PrefixReuseContract` in `prefix_reuse.py`, pure Python
+  accounting with no model, GPU, or network. Segments carry a
+  slot key, token count, public or private scope, and a
+  content version. Reuse is block aligned and segment aligned,
+  the first non-reusable block ends reuse for the request,
+  computed blocks are admitted, and eviction is least recently
+  used with evictions attributed to the tenant that wrote the
+  evicted block, next to per-tenant reused tokens. Block age
+  runs from the write and reuse does not refresh it.
+- Four identity policies share one simulation: `naive` by slot
+  key only, `tenant` with blanket tenant isolation, `versioned`
+  with content version plus private scoping and public
+  sharing, and `guarded` adding a caller time-to-live where an
+  expired block is a miss and a counted expiration. Fault
+  blocks split into cross-tenant, stale, and expired counters,
+  and one block can carry several kinds. Contracts bound fault
+  blocks, reuse rate, and evictions per requested block, name
+  every bound that broke, and reject an empty contract. Policy
+  choice keeps candidates passing the contract, picks the
+  highest reuse rate, and returns no policy at all when none
+  pass, with every candidate scored.
+- New example, `examples/run_prefix_reuse_example.py`, and
+  seeded eval, `eval/run_prefix_reuse_eval.py` (seed 42, 10
+  scenarios per family, contract zero fault blocks and at
+  least 0.40 reuse rate, one seeded fault kind per family):
+  where tenants shared a private slot name, naive reuse was
+  0.992 with 1,680 cross-tenant fault blocks, while versioned
+  kept 0.963 reuse with zero faults and blanket tenant
+  isolation fell to 0.933. A mid-window version bump left
+  naive and tenant identity serving 1,920 stale blocks at
+  0.992 and 0.967 reuse. Request gaps wider than the block
+  lifetime were the guarded harm case, zero reuse and no
+  policy passing, against 1,404 expired fault blocks for every
+  unguarded policy. Rotating prefixes through a small cache
+  faulted nobody, reused nothing, and evicted about 3,780
+  blocks per scenario under every policy. Nothing ran on a
+  GPU, and the module says so.
+- 421 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.13.0 - 2026-12-27
 
 LoRA adapter swap contracts. Capacity, prefix reuse, draft
