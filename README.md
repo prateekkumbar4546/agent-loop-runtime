@@ -5,9 +5,9 @@ loop, with the controls that make a loop safe to run unattended:
 budgets with deadline propagation, graceful degradation fallback
 chains, prompt prefix cache planning with reuse and cost
 accounting, KV cache capacity and admission planning,
-speculative decoding acceptance contracts, and chunked
-prefill scheduling with latency contracts for inference
-serving, guardrails including per-tool circuit breakers and
+speculative decoding acceptance contracts, chunked
+prefill scheduling with latency contracts, and KV cache
+preemption recovery contracts for inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -48,6 +48,8 @@ python3 eval/run_speculative_eval.py
 python3 examples/run_speculative_example.py
 python3 eval/run_chunked_prefill_eval.py
 python3 examples/run_chunked_prefill_example.py
+python3 eval/run_preemption_eval.py
+python3 examples/run_preemption_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -913,6 +915,119 @@ misses every bound. Read the numbers as a comparison between
 budgets under one stated model and as a deployment gate, not
 as a latency prediction.
 
+## KV cache preemption recovery contracts
+
+Admission planning decides how many sequences fit. It cannot
+decide what happens when the running set outgrows the cache
+anyway, because contexts grow one token per decode step and a
+batch that fit at admission can stop fitting mid-generation.
+Servers answer by preempting a sequence: evict its key-value
+state, let the rest keep decoding, and bring it back later.
+Bringing it back is where the bill arrives. Recompute throws
+the state away and rebuilds it by running prefill over the
+whole context again. Swap copies the state to host memory on
+eviction and copies it back on resume. Both costs grow with
+context length, at different rates, and swap carries a fixed
+transfer cost, so which one is cheaper flips at a break-even
+context length. `PreemptionPlanner` prices that trade before
+deployment. It is arithmetic, not serving: no model, no GPU,
+and no network, and the rates are required caller inputs with
+no defaults, because a guessed bandwidth is how a recovery
+stall ships dressed as a policy.
+
+```python
+from agent_loop_runtime import (
+    PreemptionPlanner, RecoveryContract, RecoveryCostModel,
+    RunningSequence,
+)
+
+model = RecoveryCostModel(
+    recompute_seconds_per_token=20e-6,
+    swap_bandwidth_bytes_per_second=16e9,
+    kv_bytes_per_token=64 * 1024,
+    swap_fixed_seconds=0.05)
+planner = PreemptionPlanner(
+    model, capacity_tokens=2800, decode_seconds_per_step=0.0005)
+requests = [RunningSequence("low", 0.0, 800, 1800, priority=0)]
+requests += [
+    RunningSequence(f"hi-{i}", 0.12 * i, 1450, 310, priority=1)
+    for i in range(10)]
+print(round(model.break_even_context_tokens()))   # 4234
+plan = planner.plan(requests, policy="cheapest")
+print(plan.total_preemptions, round(plan.makespan_seconds, 3))
+# 10 2.434
+guarded = planner.plan(requests, policy="cheapest",
+                       thrash_guard_after=2)
+print(guarded.total_preemptions,
+      round(guarded.makespan_seconds, 3))          # 2 2.289
+contract = RecoveryContract(max_preemptions_per_sequence=2)
+print(contract.check(plan).passed,
+      contract.check(guarded).passed)              # False True
+```
+
+Every running sequence decodes one token per step at a flat
+caller step cost, measured at the batch being planned. When a
+step pushes total context past capacity, victims are chosen
+lowest priority first, then latest arrival, then largest
+context, and preempted until the running set fits. A
+preempted sequence keeps its generated tokens; only its
+key-value state is gone. Recovery is charged on resume as one
+serial stall, swap charging both directions lumped at resume,
+because that is how a recompute or a copy-back presents to
+the streams behind it. Initial prefill is not charged:
+admission cost belongs to prefill scheduling, and this prices
+what preemption adds on top. A sequence whose final context
+exceeds capacity is rejected up front, since no recovery
+policy can ever finish it. Plans report per-sequence
+completion, preemptions, and recovery modes, plus makespan
+against an uncapacitated baseline run of the same workload,
+so slowdown is measured rather than asserted, with JSON via
+`to_dict()`.
+
+Three policies share the simulation. `recompute` and `swap`
+pay one mode for every victim. `cheapest` prices both modes
+at each victim's context when evicted and pays the lower, so
+a short victim recomputes while a long one swaps in the same
+plan. `break_even_context_tokens` solves the two linear costs
+for the length where the cheaper mode flips and returns
+`None` when one mode wins at every length, so swap never pays
+on this link is a stated answer rather than a huge number.
+
+The second failure is thrash. A resumed sequence that only
+just fits is the first candidate for the next preemption, so
+it pays recovery, decodes a few tokens, and is evicted again.
+The anti-thrash guard is a resume rule: after
+`thrash_guard_after` preemptions, a sequence only resumes
+when the cache has room for its full final context, prompt
+plus every output token still to come, so it cannot be
+evicted for growth it was always going to do. In the example
+above the unguarded plan preempts 10 times and the guarded
+plan 2, and the guard also finishes sooner, because the
+recovery stalls it prevents cost more than the waiting it
+imposes. That is not guaranteed; the eval below has a family
+where the guard trades a slightly longer makespan for far
+fewer preemptions, which is the honest shape of the trade.
+
+`RecoveryContract` states caller bounds on preemptions per
+sequence, total recovery seconds, and makespan slowdown
+against baseline, and names every sequence that broke a
+bound. A contract with no bounds is rejected, because a gate
+that cannot fail is decoration. `choose_policy` plans
+candidate policies, keeps those passing the contract when one
+is given, and picks the fastest makespan, preferring the
+earlier candidate on ties. When none pass it returns no
+policy at all, with every candidate scored.
+
+The limits are plain. Costs are linear and caller measured;
+attention cost grows with context length, prefix cache hits
+shorten a recompute, and real transfers can overlap decode,
+none of which is modelled here. Victim choice is one stated
+rule, not a claim about any particular server, and arrivals
+are a fixed list rather than a queue under sustained load.
+Read the numbers as a comparison between recovery policies
+under one stated model and as a deployment gate, not as a
+latency prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -1464,6 +1579,51 @@ small budgets fail time to first token and large ones fail
 the gap. Costs are scenario inputs with seeded jitter,
 arrivals are fixed templates, and nothing ran on a GPU.
 
+## Evaluation: KV cache preemption recovery
+
+`eval/run_preemption_eval.py` plans each seeded workload
+under recompute, swap, and cheapest recovery, plus cheapest
+with the anti-thrash guard after two preemptions. Costs are
+scenario inputs with seeded jitter, not measurements: 20
+microseconds per recomputed token, 0.5 milliseconds per
+decode step, 64 KiB of key-value state per token, and a swap
+link whose speed is the variable under test. The contract
+bounds preemptions per sequence at 3 and makespan slowdown
+against the uncapacitated baseline at 2.5x.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Makespan recompute | Makespan swap | Makespan cheapest | Makespan guarded | Recovery cheapest | Recovery guarded | Preemptions cheapest | Preemptions guarded | Pass cheapest | Pass guarded |
+|---|---|---|---|---|---|---|---|---|---|---|
+| long_context_fast_link | 3.497 | 2.995 | 2.995 | 3.028 | 0.348 | 0.284 | 9.9 | 8.0 | 0.30 | 0.70 |
+| short_context_fixed_cost | 0.851 | 1.636 | 0.851 | 0.835 | 0.169 | 0.123 | 17.7 | 12.0 | 0.00 | 0.80 |
+| slow_link | 3.200 | 20.935 | 3.200 | 3.106 | 0.703 | 0.642 | 8.3 | 7.5 | 0.40 | 0.50 |
+| thrash_guard | 2.326 | 2.212 | 2.212 | 2.263 | 0.077 | 0.034 | 7.2 | 3.4 | 0.00 | 1.00 |
+
+Read the harm rows first. On short contexts with a 50
+millisecond fixed swap cost, swap nearly doubles makespan,
+1.636 against 0.851 seconds, because every victim pays the
+fixed cost to move a state that recompute rebuilds for less;
+cheapest never swaps there and matches recompute exactly. On
+a slow link swap is catastrophic, 20.935 seconds of makespan
+and 18.438 seconds of recovery, and cheapest refuses it in
+every scenario, which is the safety property: the per-victim
+price check is what stands between a configured policy and a
+link that cannot carry it. Where contexts are long and the
+link is fast, swap wins honestly, 2.995 against 3.497
+seconds, and cheapest tracks it. The guard is the second
+result. In the thrash family one low-priority sequence beside
+a stream of high-priority arrivals is preempted 7.2 times
+unguarded and passes the contract nowhere; guarded, it is
+held out until its full final context fits, preemptions fall
+to 3.4, recovery falls from 0.077 to 0.034 seconds, and the
+contract passes everywhere, at 2.263 against 2.212 seconds of
+makespan. The guard buys bounded preemption with waiting, and
+the table shows both sides. It also lifts pass rates in the
+other families, most sharply on short contexts, 0.00 to 0.80,
+where repeat preemption was the binding failure. Nothing ran
+on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -1483,6 +1643,9 @@ agent_loop_runtime/
   chunked_prefill.py
                   chunked prefill scheduling, latency
                   contracts, token budget choice
+  preemption.py   KV cache preemption recovery contracts,
+                  recompute versus swap break-even,
+                  anti-thrash resume guard
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -1498,6 +1661,7 @@ agent_loop_runtime/
   kv_capacity_eval.py      seeded KV cache admission eval
   speculative_eval.py      seeded speculative decoding eval
   chunked_prefill_eval.py  seeded chunked prefill eval
+  preemption_eval.py  seeded preemption recovery eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -1516,11 +1680,20 @@ eval/run_speculative_eval.py
 examples/run_speculative_example.py
 eval/run_chunked_prefill_eval.py
 examples/run_chunked_prefill_example.py
+eval/run_preemption_eval.py
+examples/run_preemption_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Preemption recovery planning is arithmetic under a stated
+  linear cost model, not a serving measurement. Attention
+  cost growth with context, prefix cache hits shortening a
+  recompute, and transfers overlapping decode are not
+  modelled, victim choice is one stated rule rather than a
+  claim about a specific server, and the flat decode step
+  cost should be measured at the batch being planned.
 - Chunked prefill scheduling is arithmetic under a stated
   linear cost model, not a serving measurement. Attention
   cost growth with context, prefix cache hits, and

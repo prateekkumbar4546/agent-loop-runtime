@@ -68,6 +68,17 @@ from .speculative import (
     SpeculativeConfig,
     SpeculativePlanner,
 )
+from .preemption import (
+    PlannedSequence,
+    PolicyChoice,
+    PreemptionPlan,
+    PreemptionPlanner,
+    RecoveryChoice,
+    RecoveryContract,
+    RecoveryCostModel,
+    RecoveryReport,
+    RunningSequence,
+)
 from .runtime import (
     Action,
     AgentLoop,
@@ -82,7 +93,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __all__ = [
     "Action",
@@ -160,4 +171,13 @@ __all__ = [
     "ServeRequest",
     "StepCostModel",
     "TokenBudgetChoice",
+    "PlannedSequence",
+    "PolicyChoice",
+    "PreemptionPlan",
+    "PreemptionPlanner",
+    "RecoveryChoice",
+    "RecoveryContract",
+    "RecoveryCostModel",
+    "RecoveryReport",
+    "RunningSequence",
 ]

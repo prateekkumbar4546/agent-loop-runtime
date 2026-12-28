@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.12.0 - 2026-12-27
+
+KV cache preemption recovery contracts. Admission, prefix
+reuse, draft acceptance, and step scheduling were measurable
+before deployment, but eviction recovery was not: when a
+running batch outgrows the cache, a sequence is preempted and
+brought back by recomputing its context or by swapping its
+key-value state out to host memory and back. Which one is
+cheaper flips at a break-even context length, and a resumed
+sequence that only just fits can be evicted again and again.
+Both failures were discovered under load.
+
+- New `PreemptionPlanner`, `RecoveryCostModel`,
+  `RunningSequence`, and `RecoveryContract` in
+  `preemption.py`, pure Python accounting with no model, GPU,
+  or network. Recompute costs a fixed term plus context tokens
+  at a required caller rate. Swap costs a fixed term plus the
+  round-trip transfer of context tokens at required caller
+  bytes per token and bandwidth. Decode is one token per
+  running sequence per step at a flat caller step cost.
+  Recovery is charged on resume as one serial stall, initial
+  prefill is not charged, and a sequence whose final context
+  exceeds capacity is rejected up front.
+- Break-even context length solves the two linear costs and
+  returns `None` when one mode wins at every length, so swap
+  never pays on this link is a stated answer. Three policies
+  share one simulation: `recompute`, `swap`, and `cheapest`,
+  which prices both modes at each victim's context when
+  evicted. Victims are lowest priority first, then latest
+  arrival, then largest context. Plans report per-sequence
+  completion, preemptions, and recovery modes, plus makespan
+  against an uncapacitated baseline run of the same workload.
+- Anti-thrash resume guard: after a caller-set number of
+  preemptions, a sequence only resumes when the cache has
+  room for its full final context, so it cannot be evicted
+  for growth it was always going to do. Recovery contracts
+  bound preemptions per sequence, total recovery seconds, and
+  makespan slowdown, name every violator, and reject an empty
+  contract. Policy choice keeps candidates passing the
+  contract, picks the fastest makespan, and returns no policy
+  at all when none pass, with every candidate scored.
+- New example, `examples/run_preemption_example.py`, and
+  seeded eval, `eval/run_preemption_eval.py` (seed 42, 10
+  scenarios per family, contract at most 3 preemptions per
+  sequence and 2.5x slowdown): long contexts on a fast link
+  made swap the honest winner, 2.995s against 3.497s
+  makespan, with cheapest tracking swap. Short contexts with
+  a fixed swap cost were the harm case, swap at 1.636s
+  against 0.851s, and cheapest never swapped. A slow link
+  made swap catastrophic at 20.935s and cheapest refused it
+  in every scenario. In the thrash family the guard cut
+  preemptions from 7.2 to 3.4 and recovery from 0.077s to
+  0.034s, lifting contract pass from 0.00 to 1.00 at 2.263s
+  against 2.212s makespan. Nothing ran on a GPU, and the
+  module says so.
+- 364 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.11.0 - 2026-12-27
 
 Chunked prefill scheduling and latency contracts. Prefix
