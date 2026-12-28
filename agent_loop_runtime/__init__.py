@@ -10,6 +10,15 @@ from .adapter_swap import (
     SwapPolicyChoice,
     SwapReport,
 )
+from .batch_fairness import (
+    BatchFairnessContract,
+    BatchFairnessPlan,
+    BatchFairnessPlanner,
+    BatchRequest,
+    FairnessPolicyChoice,
+    FairnessReport,
+    PlannedBatchRequest,
+)
 from .budgets import Budget, BudgetTracker, DeadlinePolicy, DeadlineSlice, Usage
 from .chunked_prefill import (
     ChunkedPrefillPlanner,
@@ -113,7 +122,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 __all__ = [
     "Action",
@@ -216,4 +225,11 @@ __all__ = [
     "ReuseReport",
     "ReuseRequest",
     "ReuseSegment",
+    "BatchFairnessContract",
+    "BatchFairnessPlan",
+    "BatchFairnessPlanner",
+    "BatchRequest",
+    "FairnessPolicyChoice",
+    "FairnessReport",
+    "PlannedBatchRequest",
 ]

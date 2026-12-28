@@ -8,7 +8,8 @@ accounting, KV cache capacity and admission planning,
 speculative decoding acceptance contracts, chunked
 prefill scheduling with latency contracts, KV cache
 preemption recovery contracts, LoRA adapter swap
-contracts, and prefix KV cache reuse safety contracts for
+contracts, prefix KV cache reuse safety contracts, and
+continuous batching admission fairness contracts for
 inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -56,6 +57,8 @@ python3 eval/run_adapter_swap_eval.py
 python3 examples/run_adapter_swap_example.py
 python3 eval/run_prefix_reuse_eval.py
 python3 examples/run_prefix_reuse_example.py
+python3 eval/run_batch_fairness_eval.py
+python3 examples/run_batch_fairness_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1214,6 +1217,103 @@ pinned by a running sequence. Read the numbers as a comparison
 between identity policies under one stated model and as a
 deployment gate, not as a hit-rate prediction.
 
+## Continuous batching admission fairness contracts
+
+Capacity planning says how many sequences fit. It does not say
+which waiting sequence gets the next free slot, and that choice
+is where starvation hides. Shortest-first admission keeps mean
+latency low while one long request is passed by every short
+request that arrives after it. Strict priority admission does
+the same to a low tier under a steady stream of higher tiers.
+Both look healthy in a throughput dashboard, because the batch
+stays full either way. `BatchFairnessPlanner` audits admission
+policies against that failure before deployment. It is
+accounting, not serving: no model, no GPU, and no network.
+Each request has an arrival step, an output length in tokens,
+a tenant, and a priority tier where higher is more urgent. The
+model is a fixed number of sequence slots, one token per
+running sequence per step, and admission whenever a slot is
+free, in the order the policy picks.
+
+```python
+from agent_loop_runtime import (
+    BatchFairnessContract, BatchFairnessPlanner, BatchRequest)
+planner = BatchFairnessPlanner(
+    max_running=4, aging_interval_steps=25.0)
+requests = [
+    BatchRequest(f"fill-{i}", "tenant-a", 0, 20, 2)
+    for i in range(4)]
+requests.append(BatchRequest("victim", "tenant-b", 1, 40, 0))
+requests.extend(
+    BatchRequest(f"high-{i}", "tenant-a", 5 * (i + 1), 20, 2)
+    for i in range(80))
+contract = BatchFairnessContract(
+    max_wait_steps=120, max_overtakes=40,
+    min_jain_index=0.70, max_mean_slowdown=5.0)
+for policy in ("fcfs", "shortest", "priority", "aging"):
+    plan = planner.plan(requests, policy=policy)
+    print(policy, plan.max_wait_steps, plan.max_overtakes,
+          round(plan.mean_slowdown, 3),
+          contract.check(plan).passed)
+# fcfs 25 0 1.817 True
+# shortest 419 80 1.476 False
+# priority 419 80 1.476 False
+# aging 59 8 1.782 True
+print(planner.choose_policy(requests, contract=contract).policy)
+# aging
+print(planner.promotion_bound_steps(requests))
+# 50.0
+```
+
+Four policies share one simulation. `fcfs` admits in arrival
+order, nobody is overtaken, and a long request admitted early
+holds its slot while short requests queue behind the full
+batch, so mean slowdown is where it pays. `shortest` admits
+the fewest output tokens first, mean slowdown drops, and a
+long request under a steady stream of short ones waits until
+the stream ends, with the overtake count naming the
+starvation directly. `priority` admits the highest tier
+first, and a low tier under a sustained higher tier stream
+waits the same way, charged to the tier that paid it in the
+per-priority wait table. `aging` adds one effective priority
+point per `aging_interval_steps` spent waiting. A request
+that has waited longer than the tier gap times the interval
+outranks any request that arrives after that point, so fresh
+arrivals stop passing it; `promotion_bound_steps` states that
+bound for the workload, and only requests already waiting or
+running can still be ahead after it. The honest cost is that
+a stale low tier request can be admitted ahead of a fresh
+urgent one, and the per-priority wait table shows that too.
+Fairness across tenants is the Jain index over per-tenant
+mean slowdown, time in system divided by output tokens. The
+index measures equality of slowdown, not its level, so
+tenants can be equally badly served and score near 1.0, which
+is why the contract also bounds wait and overtakes directly.
+
+`BatchFairnessContract` states caller bounds on maximum wait,
+maximum overtakes, minimum Jain index, and mean slowdown, and
+names every bound that broke. A contract with no bounds is
+rejected, because a gate that cannot fail is decoration.
+`choose_policy` plans candidate policies, keeps those passing
+the contract when one is given, and picks the lowest mean
+slowdown, breaking ties toward lower maximum wait and then
+the earlier candidate. When none pass it returns no policy at
+all, with every candidate scored.
+
+The limits are plain. Slots are the only resource: key-value
+memory, prompt length, and prefill cost are not modelled, so
+a plan can be fair in slots and still infeasible in memory.
+Decode cost is flat, one token per sequence per step whatever
+the batch size, so step counts compare admission orders, not
+wall clock latency. Output length is known up front where a
+real scheduler estimates it, and shortest-first with bad
+estimates starves whoever the estimator keeps calling long.
+No policy here enforces a per-tenant quota; when one tenant
+floods the queue, the contract refusing every candidate is
+the correct answer, not a tuning problem. Read the numbers as
+a comparison between admission policies under one stated
+model and as a deployment gate, not as a latency prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -1896,6 +1996,51 @@ policy, with about 3,780 evictions per scenario, so the gate
 refuses the deployment shape rather than blaming an identity
 policy. Nothing ran on a GPU, and the module says so.
 
+## Evaluation: continuous batching admission fairness
+
+`eval/run_batch_fairness_eval.py` plans each seeded workload
+under fcfs, shortest, priority, and aging admission. Shapes
+are scenario inputs with seeded jitter, not measurements:
+decode steps are the clock and slots are the only resource,
+so each family isolates one way a waiting request gets left
+behind. The contract bounds maximum wait at 120 steps,
+maximum overtakes at 40, Jain index at least 0.70, and mean
+slowdown at most 5.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Max wait fcfs | Max wait shortest | Max wait priority | Max wait aging | Overtakes shortest | Overtakes priority | Overtakes aging | Slowdown fcfs | Slowdown shortest | Slowdown aging | Jain aging | Top wait priority | Top wait aging | Pass aging | Chosen pass |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| balanced_mix | 19 | 38 | 30 | 30 | 5 | 3 | 3 | 1.07 | 1.07 | 1.08 | 1.00 | 3 | 3 | 1.00 | 1.00 |
+| short_stream | 60 | 186 | 60 | 60 | 56 | 0 | 0 | 3.98 | 1.86 | 3.98 | 0.75 | 36 | 36 | 1.00 | 1.00 |
+| priority_flood | 28 | 288 | 242 | 47 | 55 | 45 | 6 | 1.90 | 1.63 | 1.88 | 0.98 | 13 | 17 | 1.00 | 1.00 |
+| tenant_flood | 600 | 658 | 600 | 600 | 123 | 0 | 0 | 11.10 | 9.63 | 11.10 | 0.99 | 297 | 297 | 0.00 | 0.00 |
+| urgent_burst | 830 | 887 | 890 | 830 | 58 | 12 | 0 | 12.67 | 6.83 | 12.67 | 0.70 | 46 | 710 | 0.00 | 0.00 |
+
+Read the harm rows first. In the short stream family,
+shortest admission has the best mean slowdown on the row,
+1.86 against 3.98, and the long request waits 186 steps
+while 56 later arrivals are admitted ahead of it; arrival
+order, priority at one shared tier, and aging all cap the
+wait at 60 and pay the convoy cost in slowdown instead. In
+the priority flood family, strict priority leaves the low
+tier request waiting 242 steps with 45 overtakes and
+shortest does worse at 288 and 55, while aging caps the wait
+at 47 steps and 6 overtakes, near the 50 step promotion
+bound for a two tier gap at a 25 step interval, and is the
+policy chosen. The tenant flood family is the refusal case:
+one tenant offers most of the work, every policy here is
+tenant blind, maximum wait is 600 steps under all of them,
+and no policy passes, even though the Jain index reads 0.99
+because both tenants are equally badly served. That failure
+needs a quota, not a better ordering among these four. The
+urgent burst family is the aging harm case: low tier
+requests queued long enough to age past a fresh urgent tier,
+so the urgent tier mean wait is 710 steps under aging
+against 46 under strict priority, in a workload overloaded
+enough that no policy passes. Nothing ran on a GPU, and the
+module says so.
+
 ## Project layout
 
 ```
@@ -1923,6 +2068,10 @@ agent_loop_runtime/
   prefix_reuse.py prefix KV cache reuse safety contracts,
                   tenant isolation, stale and expired reuse,
                   eviction attribution
+  batch_fairness.py
+                  continuous batching admission fairness
+                  contracts, overtake accounting, aging
+                  promotion bound
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -1941,6 +2090,8 @@ agent_loop_runtime/
   preemption_eval.py  seeded preemption recovery eval
   adapter_swap_eval.py seeded adapter swap eval
   prefix_reuse_eval.py seeded prefix reuse safety eval
+  batch_fairness_eval.py
+                  seeded batch fairness eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -1965,11 +2116,20 @@ eval/run_adapter_swap_eval.py
 examples/run_adapter_swap_example.py
 eval/run_prefix_reuse_eval.py
 examples/run_prefix_reuse_example.py
+eval/run_batch_fairness_eval.py
+examples/run_batch_fairness_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Batch fairness planning is accounting under a stated slot
+  model, not a serving measurement. Key-value memory, prompt
+  length, and prefill cost are not modelled, decode cost is
+  flat whatever the batch size, and output length is known up
+  front where a real scheduler estimates it. No policy here
+  enforces a per-tenant quota, and overtake counting is
+  quadratic in request count.
 - Prefix reuse safety planning is accounting under stated
   caller labels, not a serving measurement. Slot keys and
   versions are only as honest as the caller, segment-aligned

@@ -7,8 +7,8 @@ authors:
     given-names: Prateek Kumar
     orcid: "https://orcid.org/0009-0004-3194-6672"
   - name: "agent-loop-runtime contributors"
-version: 0.13.0
-date-released: 2026-12-27
+version: 0.15.0
+date-released: 2026-12-28
 license: MIT
 keywords:
   - agent loop
@@ -27,6 +27,8 @@ keywords:
   - time to first token
   - inference serving
   - prefix cache
+  - admission fairness
+  - starvation
   - budgets
   - trace replay
   - checkpointing
@@ -38,7 +40,8 @@ abstract: >-
   graceful degradation fallback chains, prompt prefix cache
   planning with reuse and cost accounting, KV cache capacity
   and admission planning, speculative decoding acceptance
-  contracts, chunked prefill scheduling and latency contracts, KV cache preemption recovery contracts, LoRA adapter swap contracts,
+  contracts, chunked prefill scheduling and latency contracts, KV cache preemption recovery contracts, LoRA adapter swap contracts, prefix KV cache reuse safety
+  contracts, continuous batching admission fairness contracts,
   allowlist,
   retry, circuit-breaker, rate-limit, loop-detection, and no-progress
   guardrails, a failure taxonomy, trace recording with replay, and

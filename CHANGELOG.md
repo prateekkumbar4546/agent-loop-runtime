@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.15.0 - 2026-12-28
+
+Continuous batching admission fairness contracts. Capacity
+planning said how many sequences fit, but not which waiting
+sequence gets the next free slot. Shortest-first admission
+keeps mean latency low while one long request is passed by
+every short request that arrives after it, and strict
+priority admission does the same to a low tier under a steady
+stream of higher tiers. Both look healthy in a throughput
+dashboard, because the batch stays full either way.
+
+- New `BatchFairnessPlanner`, `BatchRequest`, and
+  `BatchFairnessContract` in `batch_fairness.py`, pure Python
+  accounting with no model, GPU, or network. The model is a
+  fixed number of sequence slots, one token per running
+  sequence per step, and admission whenever a slot is free.
+  Plans report per-request wait, slowdown, and overtakes, a
+  later arrival admitted at an earlier step, plus maximum and
+  p95 wait, mean and maximum slowdown, the Jain index over
+  per-tenant mean slowdown, and mean wait by tenant and by
+  priority tier, so the tier or tenant that paid is named.
+- Four policies share one simulation: `fcfs` in arrival
+  order, `shortest` by fewest output tokens, `priority` by
+  highest tier, and `aging`, which adds one effective
+  priority point per caller interval spent waiting.
+  `promotion_bound_steps` states the aging bound for the
+  workload, the tier gap times the interval, after which
+  fresh arrivals stop passing a waiting request and only
+  requests already waiting or running can still be ahead.
+  Fairness contracts bound maximum wait, maximum overtakes,
+  minimum Jain index, and mean slowdown, name every bound
+  that broke, and reject an empty contract and a slowdown
+  bound below 1. Policy choice keeps candidates passing the
+  contract, picks the lowest mean slowdown, and returns no
+  policy at all when none pass, with every candidate scored.
+  No policy enforces a per-tenant quota, and the module says
+  so.
+- New example, `examples/run_batch_fairness_example.py`, and
+  seeded eval, `eval/run_batch_fairness_eval.py` (seed 42, 10
+  scenarios per family, contract at most 120 steps maximum
+  wait, at most 40 overtakes, at least 0.70 Jain index, at
+  most 5 mean slowdown): in the short stream family,
+  shortest admission had the best mean slowdown, 1.86
+  against 3.98, while the long request waited 186 steps with
+  56 overtakes. In the priority flood family, strict
+  priority left the low tier request waiting 242 steps with
+  45 overtakes, and aging capped it at 47 steps and 6
+  overtakes, near the 50 step promotion bound, and was
+  chosen. One tenant flooding the queue faulted every
+  policy, maximum wait 600 steps and no policy passing,
+  with a 0.99 Jain index because both tenants were equally
+  badly served. Low tier requests aged past a fresh urgent
+  tier were the aging harm case, urgent mean wait 710 steps
+  against 46 under strict priority. Nothing ran on a GPU,
+  and the module says so.
+- 448 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.14.0 - 2026-12-28
 
 Prefix KV cache reuse safety contracts. Prefix planning
