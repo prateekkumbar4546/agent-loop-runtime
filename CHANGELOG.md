@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.13.0 - 2026-12-27
+
+LoRA adapter swap contracts. Capacity, prefix reuse, draft
+acceptance, step scheduling, and eviction recovery were
+measurable before deployment, but adapter residency was not:
+only resident adapters are free to use, a request naming a
+non-resident adapter pays a load stall, and loading one
+adapter into a full cache evicts another. Which failure a
+given capacity and eviction policy produces, a rare stall, a
+steady tax, or a thrash cycle where every request loads, was
+discovered under load.
+
+- New `AdapterSwapPlanner`, `Adapter`, `AdapterRequest`, and
+  `AdapterSwapContract` in `adapter_swap.py`, pure Python
+  accounting with no model, GPU, or network. Load cost is a
+  fixed term plus adapter size at a required caller
+  bandwidth. Requests run on one serial server in arrival
+  order, so a load stall delays every request queued behind
+  it. An adapter larger than the whole capacity loads
+  transiently on every request and the plan says so per
+  request. Plans report per-request hit, load, or bypass
+  outcome, load seconds, and latency, plus mean latency
+  slowdown against an all-resident baseline run of the same
+  workload.
+- Four policies share one simulation: `lru`, `lfu` with
+  least-recent tie-breaking, `admission` behind a
+  second-touch filter so one-hit adapters never evict a
+  resident, and `pinned`, which preloads a caller-named set
+  before the window and never evicts it, so a wrong pin set
+  shows up as a bypass on every other request. Pins that
+  exceed capacity are rejected up front. Swap contracts bound
+  load fraction, total load seconds, and mean latency
+  slowdown, name every bound that broke, and reject an empty
+  contract and a slowdown bound below 1. Policy choice keeps
+  candidates passing the contract, picks the lowest mean
+  latency, and returns no policy at all when none pass, with
+  every candidate scored.
+- New example, `examples/run_adapter_swap_example.py`, and
+  seeded eval, `eval/run_adapter_swap_eval.py` (seed 42, 10
+  scenarios per family, contract at most 0.35 load fraction
+  and 3x mean latency slowdown): five adapters rotating
+  against room for four thrashed lru, lfu, and admission
+  identically at 1.000 load fraction and 2.461s mean latency,
+  and only pinning four passed, at 0.200 and 0.044s. In the
+  one-hit family the admission filter cut load fraction from
+  0.417 to 0.250 and mean latency from 0.376s to 0.091s, yet
+  still failed the slowdown bound at 4.55x; lfu matched lru
+  at 0.417. Where the hot set fit, admission was pure cost,
+  0.050 against 0.025 load fraction. A pin set naming two
+  cold adapters was the harm case, 0.322 load fraction and
+  0.178s against 0.024s for lru, and the contract refused it
+  while lru passed. Nothing ran on a GPU, and the module
+  says so.
+- 393 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.12.0 - 2026-12-27
 
 KV cache preemption recovery contracts. Admission, prefix

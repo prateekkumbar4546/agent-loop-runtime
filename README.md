@@ -6,8 +6,9 @@ budgets with deadline propagation, graceful degradation fallback
 chains, prompt prefix cache planning with reuse and cost
 accounting, KV cache capacity and admission planning,
 speculative decoding acceptance contracts, chunked
-prefill scheduling with latency contracts, and KV cache
-preemption recovery contracts for inference serving, guardrails including per-tool circuit breakers and
+prefill scheduling with latency contracts, KV cache
+preemption recovery contracts, and LoRA adapter swap
+contracts for inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -50,6 +51,8 @@ python3 eval/run_chunked_prefill_eval.py
 python3 examples/run_chunked_prefill_example.py
 python3 eval/run_preemption_eval.py
 python3 examples/run_preemption_example.py
+python3 eval/run_adapter_swap_eval.py
+python3 examples/run_adapter_swap_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1028,6 +1031,97 @@ Read the numbers as a comparison between recovery policies
 under one stated model and as a deployment gate, not as a
 latency prediction.
 
+## LoRA adapter swap contracts
+
+A base model can serve many LoRA adapters, but only the
+adapters resident in device memory are free to use. A request
+that names a non-resident adapter pays a load stall before it
+can decode, and loading one adapter into a full cache evicts
+another, so the next request for the evicted adapter pays
+again. Which failure a given resident capacity and eviction
+policy produces, a rare stall, a steady tax, or a thrash cycle
+where every request loads, is usually discovered under load.
+`AdapterSwapPlanner` prices it before deployment. It is
+arithmetic, not serving: no model, no GPU, and no network.
+Load cost is a fixed term plus adapter size at a required
+caller bandwidth, service time is a caller input per request,
+and requests run on one serial server in arrival order, so a
+load stall delays every request queued behind it. That serial
+queue is the point: a swap policy that looks cheap per request
+can be expensive per queue.
+
+```python
+from agent_loop_runtime import (
+    Adapter, AdapterRequest, AdapterSwapContract,
+    AdapterSwapPlanner,
+)
+
+names = ["a", "b", "c", "d", "e"]
+planner = AdapterSwapPlanner(
+    [Adapter(name, 100.0) for name in names],
+    capacity_mb=400.0,
+    load_bandwidth_mb_per_second=2000.0,
+    load_fixed_seconds=0.01,
+    pinned=("a", "b", "c", "d"))
+rotation = [
+    AdapterRequest(f"req-{i}", 0.04 * i, names[i % 5], 0.02)
+    for i in range(60)]
+contract = AdapterSwapContract(
+    max_load_fraction=0.35, max_mean_latency_slowdown=3.0)
+for policy in ("lru", "lfu", "admission", "pinned"):
+    plan = planner.plan(rotation, policy=policy)
+    print(policy, round(plan.load_fraction, 3),
+          round(plan.mean_latency_seconds, 3),
+          contract.check(plan).passed)
+# lru 1.0 1.26 False
+# lfu 1.0 1.26 False
+# admission 1.0 1.26 False
+# pinned 0.2 0.043 True
+print(planner.choose_policy(rotation, contract=contract).policy)
+# pinned
+```
+
+Four policies share one simulation. `lru` evicts the least
+recently used resident adapter. `lfu` evicts the least
+frequently used, ties broken by least recent use.
+`admission` is LRU behind a second-touch admission filter: an
+adapter is only retained after its second request, so one-hit
+adapters load transiently and never evict a resident, at the
+price of the second request also paying a load. `pinned`
+preloads a caller-named set before the window, that load is
+not charged, and never evicts it; other adapters share the
+remaining capacity under LRU, and when the pins fill the
+cache every other adapter loads transiently on every request,
+which is how a wrong pin set shows up. An adapter larger than
+the whole capacity can never be retained under any policy; it
+loads transiently on every request and the plan says so per
+request instead of pretending it fits. Plans report
+per-request outcome (`hit`, `load`, or `bypass`), load
+seconds, and latency, plus totals against an all-resident
+baseline run of the same workload, so mean latency slowdown
+is measured rather than asserted, with JSON via `to_dict()`.
+
+`AdapterSwapContract` states caller bounds on load fraction,
+total load seconds, and mean latency slowdown against
+baseline, and names every bound that broke. A contract with
+no bounds is rejected, because a gate that cannot fail is
+decoration, and a slowdown bound below 1 is rejected because
+no policy beats the all-resident baseline. `choose_policy`
+plans candidate policies, keeps those passing the contract
+when one is given, and picks the lowest mean latency,
+preferring the earlier candidate on ties. When none pass it
+returns no policy at all, with every candidate scored.
+
+The limits are plain. One serial server is a stated model,
+not a claim about a batched serving stack: continuous
+batching overlaps some load stalls with decode, and adapter
+loads can overlap each other. Adapter size is the only load
+driver, so per-adapter kernel setup differences are the
+caller's fixed term to measure. Arrivals are a fixed list
+rather than a queue under sustained load. Read the numbers as
+a comparison between residency policies under one stated
+model and as a deployment gate, not as a latency prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -1624,6 +1718,50 @@ other families, most sharply on short contexts, 0.00 to 0.80,
 where repeat preemption was the binding failure. Nothing ran
 on a GPU, and the module says so.
 
+## Evaluation: LoRA adapter swap
+
+`eval/run_adapter_swap_eval.py` plans each seeded workload
+under lru, lfu, admission, and pinned residency. Costs are
+scenario inputs with seeded jitter, not measurements: 100 MB
+adapters, loads at 2 GB/s plus a 10 millisecond fixed term,
+20 millisecond service, and arrivals every 40 milliseconds on
+one serial server. The contract bounds load fraction at 0.35
+and mean latency slowdown against the all-resident baseline
+at 3x.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Load fraction lru | Load fraction lfu | Load fraction admission | Load fraction pinned | Mean latency lru | Mean latency admission | Mean latency pinned | Pass lru | Pass admission | Pass pinned |
+|---|---|---|---|---|---|---|---|---|---|---|
+| hot_set_fits | 0.025 | 0.025 | 0.050 | 0.008 | 0.025 | 0.038 | 0.021 | 1.00 | 1.00 | 1.00 |
+| thrash_cycle | 1.000 | 1.000 | 1.000 | 0.200 | 2.461 | 2.461 | 0.044 | 0.00 | 0.00 | 1.00 |
+| one_hit_wonders | 0.417 | 0.417 | 0.250 | 0.200 | 0.376 | 0.091 | 0.044 | 0.00 | 0.00 | 1.00 |
+| wrong_pins | 0.025 | 0.025 | 0.050 | 0.322 | 0.024 | 0.037 | 0.178 | 1.00 | 1.00 | 0.00 |
+
+Read the harm rows first. Five adapters rotating against room
+for four thrash every eviction policy identically: load
+fraction 1.000 and 2.461 seconds mean latency, because each
+policy evicts exactly the adapter needed next and the load
+stall queues behind itself. Pinning four of the five is the
+only pass, at 0.200 load fraction and 0.044 seconds. The
+one-hit family is the admission filter's honest result: three
+hot adapters exactly fill the cache, and under LRU each
+never-repeated adapter evicts a hot one and the reload
+cascades to a 0.417 load fraction. LFU does no better, 0.417,
+because the incoming one-hit adapter still evicts someone.
+The filter cuts load fraction to 0.250 and mean latency from
+0.376 to 0.091 seconds, yet still fails the 3x slowdown bound
+at 4.55x, because the one-hit requests themselves still load
+on a serial queue; only pinning the hot set passes. Where the
+hot set fits, admission is pure cost, 0.050 load fraction
+against 0.025, the second-touch price with nothing to
+protect. And a pin set naming two cold adapters is the worst
+policy on its row, 0.322 load fraction and 0.178 seconds
+against 0.024 for LRU, and the contract refuses it while LRU
+passes, which is the safety property: pinning is a bet, and
+the contract prices losing it. Nothing ran on a GPU, and the
+module says so.
+
 ## Project layout
 
 ```
@@ -1646,6 +1784,8 @@ agent_loop_runtime/
   preemption.py   KV cache preemption recovery contracts,
                   recompute versus swap break-even,
                   anti-thrash resume guard
+  adapter_swap.py LoRA adapter swap contracts, residency
+                  policies, second-touch admission, pinning
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -1662,6 +1802,7 @@ agent_loop_runtime/
   speculative_eval.py      seeded speculative decoding eval
   chunked_prefill_eval.py  seeded chunked prefill eval
   preemption_eval.py  seeded preemption recovery eval
+  adapter_swap_eval.py seeded adapter swap eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -1682,11 +1823,19 @@ eval/run_chunked_prefill_eval.py
 examples/run_chunked_prefill_example.py
 eval/run_preemption_eval.py
 examples/run_preemption_example.py
+eval/run_adapter_swap_eval.py
+examples/run_adapter_swap_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Adapter swap planning is arithmetic under a stated serial
+  server model, not a serving measurement. Continuous
+  batching and overlapping loads are not modelled, adapter
+  size is the only load driver beyond the caller fixed term,
+  and arrivals are a fixed list rather than a queue under
+  sustained load.
 - Preemption recovery planning is arithmetic under a stated
   linear cost model, not a serving measurement. Attention
   cost growth with context, prefix cache hits shortening a

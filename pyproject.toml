@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-loop-runtime"
-version = "0.12.0"
-description = "Plan, act, observe, reflect loop runtime with budgets, deadline propagation, fallback chains, prompt prefix cache planning, KV cache capacity and admission planning, speculative decoding acceptance contracts, chunked prefill scheduling and latency contracts, KV cache preemption recovery contracts, guardrails, trace replay, and checkpoint resume. Standard library only."
+version = "0.13.0"
+description = "Plan, act, observe, reflect loop runtime with budgets, deadline propagation, fallback chains, prompt prefix cache planning, KV cache capacity and admission planning, speculative decoding acceptance contracts, chunked prefill scheduling and latency contracts, KV cache preemption recovery contracts, LoRA adapter swap contracts, guardrails, trace replay, and checkpoint resume. Standard library only."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-keywords = ["agent-loop", "guardrails", "circuit-breaker", "rate-limiting", "deadline-propagation", "fallback-chain", "graceful-degradation", "prompt-cache", "prefix-cache", "kv-cache", "speculative-decoding", "draft-model", "acceptance-rate", "chunked-prefill", "prefill-decode", "time-to-first-token", "inter-token-latency", "continuous-batching-scheduling", "preemption", "recompute", "swap-offload", "thrash-guard", "gpu-memory", "continuous-batching", "quantization", "inference-cost", "budgets", "trace-replay", "checkpointing", "evaluation"]
+keywords = ["agent-loop", "guardrails", "circuit-breaker", "rate-limiting", "deadline-propagation", "fallback-chain", "graceful-degradation", "prompt-cache", "prefix-cache", "kv-cache", "speculative-decoding", "draft-model", "acceptance-rate", "chunked-prefill", "prefill-decode", "time-to-first-token", "inter-token-latency", "continuous-batching-scheduling", "preemption", "recompute", "swap-offload", "thrash-guard", "lora", "adapter-swap", "multi-lora", "adapter-residency", "gpu-memory", "continuous-batching", "quantization", "inference-cost", "budgets", "trace-replay", "checkpointing", "evaluation"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",
