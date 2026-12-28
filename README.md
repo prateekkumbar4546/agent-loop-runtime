@@ -9,7 +9,8 @@ speculative decoding acceptance contracts, chunked
 prefill scheduling with latency contracts, KV cache
 preemption recovery contracts, LoRA adapter swap
 contracts, prefix KV cache reuse safety contracts, and
-continuous batching admission fairness contracts for
+continuous batching admission fairness contracts, and
+prefill and decode disaggregation KV transfer contracts for
 inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -59,6 +60,8 @@ python3 eval/run_prefix_reuse_eval.py
 python3 examples/run_prefix_reuse_example.py
 python3 eval/run_batch_fairness_eval.py
 python3 examples/run_batch_fairness_example.py
+python3 eval/run_kv_transfer_eval.py
+python3 examples/run_kv_transfer_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1314,6 +1317,127 @@ the correct answer, not a tuning problem. Read the numbers as
 a comparison between admission policies under one stated
 model and as a deployment gate, not as a latency prediction.
 
+## Prefill and decode disaggregation KV transfer contracts
+
+Splitting prefill and decode onto different workers trades a
+compute problem for a data movement problem. The key-value
+state built during prefill has to cross an interconnect
+before decode can start, and that link is shared. A bulk
+request with a long prompt moves a large block of state, and
+every interactive request whose state is ready behind it
+waits for the whole block, because a transfer in flight is
+not preempted. Time to first token then fails on the link,
+while both worker pools look healthy in their own
+dashboards: prefill finished on time and decode was idle,
+waiting. `KVTransferPlanner` audits transfer scheduling
+policies against that failure before deployment. It is
+accounting, not serving: no model, no GPU, and no network.
+The caller states a prefill rate, key-value bytes per prompt
+token, and a link bandwidth. Prefill runs first come first
+served on one prefill engine, each prefill releases one
+transfer onto one shared serial link, and decode starts
+when both prefill and transfer are done.
+
+```python
+from agent_loop_runtime import (
+    KVTransferContract, KVTransferPlanner, TransferRequest)
+planner = KVTransferPlanner(
+    prefill_tokens_per_second=100_000,
+    link_bytes_per_second=1_000_000_000,
+    bytes_per_token=100_000,
+    transfer_fixed_seconds=0.001,
+    recompute_tokens_per_second=20_000,
+    recompute_fixed_seconds=0.05)
+requests = [
+    TransferRequest(f"bulk-{i}", "tenant-bulk", 0.0, 8000, 10.0)
+    for i in range(6)]
+requests.extend(
+    TransferRequest(f"interactive-{i}", "tenant-interactive",
+                    0.2 + 0.5 * i, 500, 1.0)
+    for i in range(12))
+contract = KVTransferContract(
+    max_mean_ttft_seconds=2.0, max_deadline_miss_fraction=0.01)
+for policy in ("fcfs", "smallest", "deadline", "fair_share"):
+    plan = planner.plan(requests, policy=policy)
+    print(policy, round(plan.mean_ttft_seconds, 3),
+          round(plan.deadline_miss_fraction, 3),
+          round(plan.mean_ttft_by_tenant["tenant-interactive"], 3),
+          contract.check(plan).passed)
+# fcfs 2.487 0.5 2.289 False
+# smallest 1.321 0.0 0.42 True
+# deadline 1.321 0.0 0.42 True
+# fair_share 1.321 0.0 0.42 True
+print(planner.choose_policy(requests, contract=contract).policy)
+# smallest
+print(planner.break_even_prompt_tokens())
+# 980.0
+```
+
+Four policies share one simulation. `fcfs` moves state in
+the order transfers become ready; nobody is overtaken, and
+one bulk transfer at the head of the queue delays every
+interactive transfer behind it. `smallest` moves the fewest
+key-value bytes first; mean time to first token drops, and a
+large transfer under a steady stream of small ones waits
+until the stream ends, deadline or not. `deadline` moves
+the earliest stated time to first token deadline first, with
+unbudgeted requests last; it protects the requests that
+named a budget and charges the wait to the ones that did
+not, or named a loose one. `fair_share` moves state for the
+tenant that has moved the fewest bytes so far; one tenant
+flooding the link with bulk prompts cannot hold it, and the
+honest cost is that a tenant sending many tiny requests
+keeps a low byte count and can stay ahead of another tenant
+large urgent transfer. Plans report per-request prefill,
+transfer wait, and time to first token, plus mean, p95, and
+maximum time to first token, deadline miss fraction over
+budgeted requests, slowdown against the same request alone
+on an empty system, link busy time and utilisation, and
+mean time to first token and miss fraction by tenant, so the
+tenant that paid for the queue is named.
+
+Layerwise overlap is a caller fraction: with
+`overlap_fraction` set, a transfer becomes ready that
+fraction of the way through prefill instead of at the end,
+as when early layers move while later layers still compute.
+Overlap hides transfer time behind prefill only when the
+link is free; under a queued link it just joins the queue
+earlier. `break_even_prompt_tokens` prices the alternative
+to moving state at all, recomputing the prompt on the
+decode worker at a caller rate, and returns `None` when one
+mode is cheaper at every positive length, so transfer never
+pays on this link is a stated answer rather than a tuning
+problem. `link_load_ratio` states offered transfer work
+over a window; above 1 the queue grows without bound in
+that window and no ordering policy fixes it.
+
+`KVTransferContract` states caller bounds on mean and p95
+time to first token, deadline miss fraction, and mean
+slowdown, and names every bound that broke. A contract with
+no bounds is rejected, because a gate that cannot fail is
+decoration. `choose_policy` plans candidate policies, keeps
+those passing the contract when one is given, and picks the
+lowest mean time to first token, breaking ties toward lower
+p95 and then the earlier candidate. When none pass it
+returns no policy at all, with every candidate scored.
+
+The limits are plain. One prefill engine and one link, both
+serial and nonpreemptive; real deployments shard both, and
+sharding changes who waits, though not the total bytes. The
+link is work conserving: it never idles waiting for a
+future small or urgent transfer, so a policy only orders
+transfers that are already ready. Bytes per token and both
+rates are caller constants; attention cost growth,
+compression, sparsity, and prefix reuse shortening the
+state are not modelled. Decode capacity is not modelled,
+so a plan can meet its time to first token contract and
+still have nowhere to decode. Deadlines are caller labels,
+and a request that understates its budget buys priority
+under `deadline`; nothing here audits the honesty of the
+label. Read the numbers as a comparison between transfer
+policies under one stated model and as a deployment gate,
+not as a latency prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -2041,6 +2165,58 @@ against 46 under strict priority, in a workload overloaded
 enough that no policy passes. Nothing ran on a GPU, and the
 module says so.
 
+## Evaluation: KV transfer contracts
+
+`eval/run_kv_transfer_eval.py` plans each seeded workload
+under fcfs, smallest, deadline, and fair_share transfer
+ordering. Shapes are scenario inputs with seeded jitter, not
+measurements: one prefill engine at 100,000 tokens per
+second, 100,000 key-value bytes per prompt token, and one
+shared link at 1,000,000,000 bytes per second unless a
+family says otherwise, so a transfer takes ten times as
+long per token as prefill and the link queue is where time
+to first token is decided. The contract bounds mean time to
+first token at 2.0 seconds and deadline miss fraction at
+0.01.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Mean TTFT fcfs | Mean TTFT smallest | Mean TTFT deadline | Mean TTFT fair_share | Miss fcfs | Miss smallest | Miss deadline | Miss fair_share | Worst tenant miss fcfs | Worst tenant miss deadline | Worst tenant miss fair_share | Break-even tokens | Pass fcfs | Pass smallest | Pass deadline | Pass fair_share | Chosen pass |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| balanced_mix | 0.113 | 0.113 | 0.113 | 0.113 | 0.000 | 0.000 | 0.000 | 0.000 | 0.00 | 0.00 | 0.00 | 980 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| bulk_flood | 2.420 | 1.276 | 1.290 | 1.290 | 0.478 | 0.000 | 0.000 | 0.000 | 0.72 | 0.00 | 0.00 | 980 | 0.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| deadline_mix | 1.313 | 1.294 | 1.842 | 1.560 | 0.031 | 0.031 | 0.000 | 0.031 | 0.50 | 0.00 | 0.50 | 980 | 0.00 | 0.00 | 1.00 | 0.00 | 1.00 |
+| link_saturation | 10.974 | 9.010 | 10.974 | 10.970 | 0.970 | 0.802 | 0.970 | 0.970 | 0.99 | 0.99 | 0.99 | 980 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| fair_share_harm | 1.194 | 1.176 | 1.642 | 1.582 | 0.024 | 0.024 | 0.000 | 0.009 | 0.50 | 0.00 | 0.18 | 980 | 0.00 | 0.00 | 1.00 | 0.80 | 1.00 |
+| slow_link | 3.961 | 3.961 | 3.961 | 3.961 | 1.000 | 1.000 | 1.000 | 1.000 | 1.00 | 1.00 | 1.00 | 52 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+
+Read the refusal rows first. In the link saturation family,
+offered transfer work far exceeds the link, smallest-first
+improves mean time to first token to 9.010 seconds against
+10.974 and still misses 0.802 of deadlines, and no policy
+passes; that failure needs bandwidth, fewer bytes, or
+recompute, not a better queue order. In the slow link
+family the link drops to a tenth of the bandwidth and
+requests arrive far enough apart that nothing queues, yet
+every request misses at slowdown 1.0 because the transfer
+alone exceeds the budget, and recompute on the decode
+worker is cheaper at these prompt lengths, past the 52
+token break-even. In the bulk flood family, arrival order
+leaves the interactive tenant at 0.72 worst tenant miss
+behind six bulk transfers, while smallest, deadline, and
+fair_share all clear it. In the deadline mix family, many
+small loose budget transfers queue ahead of one large tight
+budget transfer each wave; smallest-first has the best mean
+on the row, 1.294 seconds, and half the large requests
+miss, while deadline ordering is the only policy that
+passes, at the worst mean, 1.842. The fair share harm
+family is the fairness cost case: a tenant sending many
+tiny loose budget requests keeps a low byte count and stays
+ahead of large urgent transfers, so about a fifth of the
+urgent tenant requests miss under fair_share while deadline
+ordering misses none. Nothing ran on a GPU, and the module
+says so.
+
 ## Project layout
 
 ```
@@ -2072,6 +2248,9 @@ agent_loop_runtime/
                   continuous batching admission fairness
                   contracts, overtake accounting, aging
                   promotion bound
+  kv_transfer.py  prefill and decode disaggregation KV
+                  transfer contracts, link queue policies,
+                  recompute break-even
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -2092,6 +2271,8 @@ agent_loop_runtime/
   prefix_reuse_eval.py seeded prefix reuse safety eval
   batch_fairness_eval.py
                   seeded batch fairness eval
+  kv_transfer_eval.py
+                  seeded KV transfer eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -2118,11 +2299,19 @@ eval/run_prefix_reuse_eval.py
 examples/run_prefix_reuse_example.py
 eval/run_batch_fairness_eval.py
 examples/run_batch_fairness_example.py
+eval/run_kv_transfer_eval.py
+examples/run_kv_transfer_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- KV transfer planning is accounting under a stated serial
+  link model, not a serving measurement. One prefill engine
+  and one nonpreemptive work-conserving link, caller bytes
+  per token and rates, no compression, sparsity, or prefix
+  reuse shortening the state, and no decode capacity model.
+  Deadlines are caller labels and are not audited.
 - Batch fairness planning is accounting under a stated slot
   model, not a serving measurement. Key-value memory, prompt
   length, and prefill cost are not modelled, decode cost is

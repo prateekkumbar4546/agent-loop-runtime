@@ -69,6 +69,15 @@ from .kv_capacity import (
     ModelShape,
     SequenceRequest,
 )
+from .kv_transfer import (
+    KVTransferContract,
+    KVTransferPlan,
+    KVTransferPlanner,
+    PlannedTransfer,
+    TransferPolicyChoice,
+    TransferReport,
+    TransferRequest,
+)
 from .mock_model import DeterministicMockModel, ScriptedModel
 from .prompt_cache import (
     CacheCostModel,
@@ -122,7 +131,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 __all__ = [
     "Action",
@@ -232,4 +241,11 @@ __all__ = [
     "FairnessPolicyChoice",
     "FairnessReport",
     "PlannedBatchRequest",
+    "KVTransferContract",
+    "KVTransferPlan",
+    "KVTransferPlanner",
+    "PlannedTransfer",
+    "TransferPolicyChoice",
+    "TransferReport",
+    "TransferRequest",
 ]

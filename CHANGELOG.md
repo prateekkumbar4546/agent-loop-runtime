@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.16.0 - 2026-12-28
+
+Prefill and decode disaggregation KV transfer contracts.
+Capacity, admission, prefix reuse, and batch fairness said
+whether sequences fit and which one runs next, but not what
+happens when prefill and decode sit on different workers and
+the key-value state has to cross a shared interconnect
+before decode can start. A bulk prompt moves a large block
+of state, every interactive request ready behind it waits
+for the whole block because a transfer in flight is not
+preempted, and time to first token fails on the link while
+both worker pools look healthy in their own dashboards.
+
+- New `KVTransferPlanner`, `TransferRequest`, and
+  `KVTransferContract` in `kv_transfer.py`, pure Python
+  accounting with no model, GPU, or network. The caller
+  states a prefill rate, key-value bytes per prompt token,
+  and a link bandwidth. Prefill runs first come first
+  served on one engine, each prefill releases one transfer
+  onto one shared serial nonpreemptive link, and decode
+  starts when both are done. Layerwise overlap is a caller
+  fraction that releases the transfer partway through
+  prefill. Plans report per-request prefill, transfer wait,
+  and time to first token, plus mean, p95, and maximum time
+  to first token, deadline miss fraction over budgeted
+  requests, slowdown against the same request alone on an
+  empty system, link busy time and utilisation, and mean
+  time to first token and miss fraction by tenant.
+- Four policies share one simulation: `fcfs` in transfer
+  ready order, `smallest` by fewest key-value bytes,
+  `deadline` by earliest stated time to first token
+  deadline with unbudgeted requests last, and `fair_share`
+  by fewest bytes moved per tenant so far. The link is work
+  conserving and never idles for a future request.
+  `break_even_prompt_tokens` prices recomputing the prompt
+  on the decode worker against moving its state and returns
+  `None` when one mode wins at every length.
+  `link_load_ratio` states offered transfer work over a
+  window, above 1 meaning no ordering policy drains it.
+  Contracts bound mean and p95 time to first token, deadline
+  miss fraction, and mean slowdown, name every bound that
+  broke, and reject an empty contract and a slowdown bound
+  below 1. Policy choice keeps candidates passing the
+  contract, picks the lowest mean time to first token, and
+  returns no policy at all when none pass, with every
+  candidate scored. Decode capacity and deadline honesty
+  are not modelled, and the module says so.
+- New example, `examples/run_kv_transfer_example.py`, and
+  seeded eval, `eval/run_kv_transfer_eval.py` (seed 42, 10
+  scenarios per family, contract at most 2.0 seconds mean
+  time to first token and at most 0.01 deadline miss
+  fraction): six bulk prompts ahead of an interactive
+  stream left the interactive tenant at 0.72 worst tenant
+  miss under arrival order, cleared by the other three
+  policies. Small loose budget transfers queued ahead of a
+  large tight budget transfer gave smallest-first the best
+  mean time to first token, 1.294 seconds, with half the
+  large requests missing, and only deadline ordering
+  passed, at 1.842 seconds. Offered work far past link
+  capacity faulted every policy, smallest-first still
+  missing 0.802 of deadlines. A tenant sending many tiny
+  requests stayed ahead under fair_share on a low byte
+  count, about a fifth of the urgent tenant requests
+  missing. On a link at a tenth of the bandwidth nothing
+  queued and every request still missed at slowdown 1.0,
+  with recompute cheaper past the 52 token break-even.
+  Nothing ran on a GPU, and the module says so.
+- 474 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.15.0 - 2026-12-28
 
 Continuous batching admission fairness contracts. Capacity
