@@ -79,6 +79,17 @@ from .kv_transfer import (
     TransferRequest,
 )
 from .mock_model import DeterministicMockModel, ScriptedModel
+from .paged_blocks import (
+    BlockAllocationError,
+    BlockOperation,
+    BlockStats,
+    PagedBlockContract,
+    PagedBlockManager,
+    PagedBlockPlan,
+    PagedBlockPlanner,
+    PagedBlockReport,
+    PagedModeChoice,
+)
 from .prompt_cache import (
     CacheCostModel,
     CachePlan,
@@ -131,7 +142,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 __all__ = [
     "Action",
@@ -248,4 +259,13 @@ __all__ = [
     "TransferPolicyChoice",
     "TransferReport",
     "TransferRequest",
+    "BlockAllocationError",
+    "BlockOperation",
+    "BlockStats",
+    "PagedBlockContract",
+    "PagedBlockManager",
+    "PagedBlockPlan",
+    "PagedBlockPlanner",
+    "PagedBlockReport",
+    "PagedModeChoice",
 ]

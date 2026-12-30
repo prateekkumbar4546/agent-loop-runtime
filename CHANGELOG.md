@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.17.0 - 2026-12-30
+
+Paged attention block table copy-on-write fork contracts.
+Prefix reuse said whether cached state may be reused, but
+not what happens when a sequence forks and two block
+tables point at the same physical blocks. If both branches
+append different tokens into a shared partial tail block,
+the second writer overwrites the first, neither sequence
+errors, and generation continues from a history that is
+partly the other branch history.
+
+- New `PagedBlockManager`, `PagedBlockPlanner`, and
+  `PagedBlockContract` in `paged_blocks.py`, pure Python
+  accounting with no model, GPU, or kernel. Physical
+  blocks hold caller token ids so corruption is a read-back
+  mismatch, not a claim. Three fork modes share one
+  manager: `copy_on_write` shares every block at fork and
+  copies only a shared partial tail before appending into
+  it, at most one block minus one token per append;
+  `eager_copy` copies the whole prefix per branch;
+  `shared_mutable` writes in place and is the unsafe
+  baseline that shows the corruption. Allocation is
+  atomic, so a create, fork, or append that cannot get
+  every block it needs raises `BlockAllocationError` and
+  leaves contents, tables, and reference counts unchanged.
+  Blocks return to the pool only at reference count zero,
+  reuse is lowest free id first, and `audit` re-derives
+  every reference count from the live tables. The planner
+  replays an operation list tracking expected tokens
+  independently, counts corrupted sequences even if later
+  freed, and counts steps lost because their sequence
+  never became live. Contracts bound corrupted sequences,
+  leaked blocks, tokens copied, allocation failure
+  fraction, and peak block fraction, reject an empty
+  contract, and mode choice returns no mode when none
+  pass. Truncation, eviction, swapping, multi-worker races,
+  and hash based prefix lookup are not modelled, and the
+  module says so.
+- New example, `examples/run_paged_blocks_example.py`, and
+  seeded eval, `eval/run_paged_blocks_eval.py` (seed 42,
+  10 scenarios per family, contract at most 0 corrupted
+  sequences, 0 leaked blocks, 4096 tokens copied, and 0.05
+  allocation failure fraction): shared mutable writing
+  corrupted 7 of 8 beam branches and 31 of 32 fanout
+  branches with no error raised, while copy-on-write
+  copied 67 and 240 tokens against eager copy at 8259 and
+  65776. Append heavy branches passed under both safe
+  modes. Churn cycles leaked zero blocks. Pool exhaustion
+  passed under no mode, copy-on-write failing 0.413 of
+  steps and eager copy 0.908, with zero corruption from
+  atomic allocation. Forking at an exact block boundary
+  corrupted nothing even under shared_mutable, which is
+  how a missing guard hides from a boundary-only test
+  suite. Nothing ran on a GPU, and the module says so.
+- 512 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.16.0 - 2026-12-28
 
 Prefill and decode disaggregation KV transfer contracts.

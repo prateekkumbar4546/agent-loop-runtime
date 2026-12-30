@@ -10,7 +10,8 @@ prefill scheduling with latency contracts, KV cache
 preemption recovery contracts, LoRA adapter swap
 contracts, prefix KV cache reuse safety contracts, and
 continuous batching admission fairness contracts, and
-prefill and decode disaggregation KV transfer contracts for
+prefill and decode disaggregation KV transfer contracts, and
+paged attention block table copy-on-write fork contracts for
 inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -62,6 +63,8 @@ python3 eval/run_batch_fairness_eval.py
 python3 examples/run_batch_fairness_example.py
 python3 eval/run_kv_transfer_eval.py
 python3 examples/run_kv_transfer_example.py
+python3 eval/run_paged_blocks_eval.py
+python3 examples/run_paged_blocks_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1438,6 +1441,121 @@ label. Read the numbers as a comparison between transfer
 policies under one stated model and as a deployment gate,
 not as a latency prediction.
 
+## Paged attention block table copy-on-write fork contracts
+
+Paged key-value cache allocation stores a sequence as a
+block table: a list of fixed size physical blocks, shared
+between sequences when one sequence forks from another, as
+in beam search, parallel sampling, and speculative
+branches. Sharing is where the savings are, and also where
+a quiet correctness bug lives. If a fork shares the parent
+tail block and both sequences then append different tokens
+into that same block, the second writer overwrites the
+first writer tokens. Neither sequence errors. Each one
+simply reads back a history that is partly the other
+sequence history, and generation continues from corrupted
+state. The standard guard is reference counting plus
+copy-on-write: a shared block is copied before the first
+write into it, and a block returns to the free pool only
+when its last reference goes away. `PagedBlockManager`
+makes that contract executable and auditable before
+deployment. It is accounting, not serving: no model, no
+GPU, and no kernel. Physical blocks hold caller token ids
+so corruption is observable as a read-back mismatch
+instead of a claim.
+
+```python
+from agent_loop_runtime import (
+    BlockOperation, PagedBlockContract, PagedBlockPlanner)
+planner = PagedBlockPlanner(total_blocks=1024, block_tokens=16)
+operations = [BlockOperation(
+    "create", "parent", tokens=tuple(range(1032)))]
+for branch in range(8):
+    operations.append(BlockOperation(
+        "fork", f"branch-{branch}", source_id="parent"))
+for branch in range(8):
+    operations.append(BlockOperation(
+        "append", f"branch-{branch}",
+        tokens=tuple(100_000 + branch * 1_000 + i
+                     for i in range(64))))
+contract = PagedBlockContract(
+    max_corrupted_sequences=0, max_leaked_blocks=0,
+    max_tokens_copied=4096,
+    max_allocation_failure_fraction=0.05)
+for mode in ("copy_on_write", "eager_copy", "shared_mutable"):
+    plan = planner.plan(operations, mode=mode)
+    print(mode, plan.corrupted_sequences, plan.tokens_copied,
+          plan.peak_used_blocks, contract.check(plan).passed)
+# copy_on_write 0 64 105 True
+# eager_copy 0 8256 617 False
+# shared_mutable 7 0 97 False
+print(planner.choose_mode(operations, contract=contract).mode)
+# copy_on_write
+```
+
+Three fork modes share one manager. `copy_on_write`
+shares every block at fork, increments reference counts,
+and copies only a shared partial tail block before
+appending into it, so one append copies at most one block
+minus one token whatever the prefix length; a fork whose
+tail block is already full copies nothing, because the
+next token lands in a fresh block. `eager_copy` copies
+every block at fork, safe under any later write pattern
+and paying the full prefix copy for every branch,
+including branches that never write. `shared_mutable`
+shares blocks and writes in place. It is the unsafe
+baseline, kept so the eval can show the corruption a
+missing copy-on-write guard produces, and so a workload
+where it happens not to corrupt is visible as luck rather
+than proof. Allocation is atomic: a create, fork, or
+append that cannot get every block it needs raises
+`BlockAllocationError` and leaves sequence contents, block
+tables, and reference counts exactly as they were, with
+only the failed allocation counter moving. Freed blocks
+return to the pool only at reference count zero, reuse is
+lowest free block id first so it is deterministic, and
+`audit` re-derives every reference count from the live
+block tables and names any mismatch, any block both free
+and referenced, and any block referenced twice by one
+sequence.
+
+`PagedBlockPlanner` replays a caller operation list under
+each mode, tracking the expected logical tokens of every
+live sequence independently of the manager. After each
+operation it reads every live sequence back and counts
+corrupted sequences and corruption events, so a sequence
+corrupted and then freed is still counted, and a step
+whose sequence never became live because its create or
+fork failed on allocation counts as lost work. Plans
+report copies and tokens copied, peak and final block
+use, shared blocks, allocation failures and their
+fraction, leaked blocks, audit violations, and mean
+logical tail waste. `PagedBlockContract` bounds corrupted
+sequences, leaked blocks, tokens copied, allocation
+failure fraction, and peak block fraction, and names
+every bound that broke; a contract with no bounds is
+rejected, because a gate that cannot fail is decoration.
+`choose_mode` keeps modes passing the contract and picks
+the fewest tokens copied, then the lowest peak block use,
+then the earlier candidate, returning no mode at all when
+none pass. A contract that does not bound corruption can
+pick `shared_mutable` on copy cost alone, which is why the
+eval contract bounds corruption at zero.
+
+The limits are plain. One block pool, one block size,
+append only sequences: truncation, sliding window
+eviction, and block swapping to host memory are not
+modelled. Token ids stand in for key-value state, so copy
+cost is counted in tokens copied, not bytes, bandwidth, or
+kernel time, and a real copy moves every layer and head.
+Reference counts are exact integers updated in one thread,
+so races between a finishing sequence and a fork on
+another worker are not modelled. Prefix sharing is by fork
+only; two unrelated sequences with the same prompt do not
+share blocks here. Read the numbers as a comparison
+between fork modes under one stated model and as a
+deployment gate, not as a serving measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -2217,6 +2335,51 @@ urgent tenant requests miss under fair_share while deadline
 ordering misses none. Nothing ran on a GPU, and the module
 says so.
 
+## Evaluation: paged block fork contracts
+
+`eval/run_paged_blocks_eval.py` replays each seeded
+workload under copy_on_write, eager_copy, and
+shared_mutable fork modes. Shapes are scenario inputs with
+seeded jitter, not measurements: blocks hold 16 tokens,
+token ids stand in for key-value state, and copy cost is
+counted in tokens copied. The contract bounds corrupted
+sequences at 0, leaked blocks at 0, tokens copied at 4096,
+and allocation failure fraction at 0.05.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Corrupted cow | Corrupted eager | Corrupted mutable | Copied cow | Copied eager | Copied mutable | Peak cow | Peak eager | Failure cow | Failure eager | Leaked cow | Pass cow | Pass eager | Pass mutable | Chosen | Chosen cow |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| beam_divergence | 0.0 | 0.0 | 7.0 | 67 | 8259 | 0 | 0.103 | 0.603 | 0.000 | 0.000 | 0.0 | 1.00 | 0.00 | 0.00 | 1.00 | 1.00 |
+| prefix_fanout | 0.0 | 0.0 | 31.0 | 240 | 65776 | 0 | 0.020 | 0.520 | 0.000 | 0.000 | 0.0 | 1.00 | 0.00 | 0.00 | 1.00 | 1.00 |
+| append_heavy | 0.0 | 0.0 | 5.0 | 46 | 1582 | 0 | 0.397 | 0.491 | 0.000 | 0.000 | 0.0 | 1.00 | 1.00 | 0.00 | 1.00 | 1.00 |
+| churn_cycles | 0.0 | 0.0 | 80.0 | 994 | 16354 | 0 | 0.070 | 0.164 | 0.000 | 0.000 | 0.0 | 1.00 | 0.00 | 0.00 | 1.00 | 1.00 |
+| pool_exhaustion | 0.0 | 0.0 | 11.0 | 106 | 521 | 0 | 1.000 | 0.771 | 0.413 | 0.908 | 0.0 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| tail_full_fork | 0.0 | 0.0 | 0.0 | 0 | 4096 | 0 | 0.062 | 0.312 | 0.000 | 0.000 | 0.0 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+
+Read the refusal and hiding rows first. In the pool
+exhaustion family the pool is too small for the branches
+asked for: copy-on-write still fails 0.413 of steps and
+eager copy 0.908, because each eager fork needs the whole
+prefix in fresh blocks before it can start, and no mode
+passes. Atomic allocation means the safe modes corrupt
+nothing while failing, but the fix is a bigger pool or
+fewer branches, not a different fork mode. In the tail
+full fork family the parent length is an exact block
+multiple, appends land in fresh blocks, and even
+shared_mutable corrupts nothing and passes. That is how a
+missing copy-on-write guard hides from a test suite that
+only forks at block boundaries. Where the tail is partial,
+the unsafe mode corrupts 7 of 8 beam branches and 31 of 32
+fanout branches without raising any error, while
+copy-on-write copies 67 and 240 tokens against eager copy
+at 8259 and 65776. In the append heavy family both safe
+modes pass, because branches append far more than the
+prefix they forked from and copy cost stops being the
+deciding term. Churn cycles return every block with zero
+leaks under copy-on-write. Nothing ran on a GPU, and the
+module says so.
+
 ## Project layout
 
 ```
@@ -2251,6 +2414,9 @@ agent_loop_runtime/
   kv_transfer.py  prefill and decode disaggregation KV
                   transfer contracts, link queue policies,
                   recompute break-even
+  paged_blocks.py paged attention block table copy-on-write
+                  fork contracts, reference counting,
+                  atomic allocation, corruption audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -2273,6 +2439,8 @@ agent_loop_runtime/
                   seeded batch fairness eval
   kv_transfer_eval.py
                   seeded KV transfer eval
+  paged_blocks_eval.py
+                  seeded paged block fork eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -2301,11 +2469,19 @@ eval/run_batch_fairness_eval.py
 examples/run_batch_fairness_example.py
 eval/run_kv_transfer_eval.py
 examples/run_kv_transfer_example.py
+eval/run_paged_blocks_eval.py
+examples/run_paged_blocks_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Paged block fork planning is accounting under a stated
+  block model, not a serving measurement. One pool, one
+  block size, append only sequences, token ids standing in
+  for key-value state, copy cost in tokens copied rather
+  than bytes or kernel time, single threaded reference
+  counts, and prefix sharing by fork only.
 - KV transfer planning is accounting under a stated serial
   link model, not a serving measurement. One prefill engine
   and one nonpreemptive work-conserving link, caller bytes
@@ -2324,7 +2500,9 @@ tests/            unittest suite, no third-party packages
   versions are only as honest as the caller, segment-aligned
   blocks undercount tokenizer-level reuse across segment
   boundaries, and copy-on-write sharing, reference counts, and
-  blocks pinned by running sequences are not modelled.
+  blocks pinned by running sequences are not modelled in
+  that planner; fork sharing is covered by the paged block
+  contracts above.
 - Adapter swap planning is arithmetic under a stated serial
   server model, not a serving measurement. Continuous
   batching and overlapping loads are not modelled, adapter
