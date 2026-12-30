@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.19.0 - 2026-12-30
+
+Grammar constrained decoding contracts with budget aware
+viability pruning. Token masking fixes invalid tokens and
+premature end of sequence by construction, but it cannot
+stop a model from walking one locally legal token at a
+time into a corner the output budget cannot close, such
+as adding array elements until the closing tokens no
+longer fit. That request burns its whole budget and
+returns truncated text no retry with the same budget can
+repair.
+
+- New `Grammar`, `DecodingRequest`,
+  `GrammarDecodingPlanner`, and
+  `GrammarDecodingContract` in `grammar_decoding.py`,
+  pure Python accounting with no model, GPU, or network.
+  The grammar is a deterministic automaton over whole
+  caller tokens with accepting states and an end of
+  sequence token; each request carries per step candidate
+  tokens with caller scores and an output budget that
+  includes end of sequence. Three policies replay the
+  same requests with greedy choice: `unconstrained` picks
+  the top candidate, `masked` removes candidates with no
+  transition from the current state and end of sequence
+  outside accepting states, and `viable` additionally
+  keeps only candidates whose next state can still reach
+  acceptance and emit end of sequence inside the tokens
+  remaining, using exact shortest distances to acceptance
+  from a reverse breadth first search. Every request ends
+  in one recorded outcome: completed valid, invalid token,
+  premature end of sequence, dead end with the remaining
+  tokens a server would have wasted, no allowed candidate,
+  truncated at the budget, or stream exhausted. Plans
+  report valid fraction, failure counts, mean tokens
+  emitted, score loss per emitted token against the top
+  candidate, mean allowed vocabulary fraction, forced
+  steps, and doomed remaining tokens. Contracts bound
+  valid fraction from below and invalid tokens, dead
+  ends, stalled requests, and mean score loss from above,
+  reject an empty contract, name every broken bound, and
+  policy choice returns no policy when none pass.
+  Context free nesting beyond caller unrolled states,
+  tokenizer splits, sampling, mask kernel cost, and retry
+  or repair are not modelled, and the module says so.
+- New example, `examples/run_grammar_decoding_example.py`,
+  and seeded eval, `eval/run_grammar_decoding_eval.py`
+  (seed 42, 10 scenarios per family, 30 requests per
+  scenario, contract valid fraction at least 0.95,
+  invalid, dead end, and stalled requests at 0, mean
+  score loss per token at most 0.60): in the nested loop
+  family masked decoding dead ended on all 30 requests
+  per scenario at 13.0 mean tokens while viability
+  completed every request at 16.0 tokens and 0.318 score
+  loss, and unconstrained failed the same way as masked.
+  Invalid top token and premature end of sequence
+  families failed unconstrained on all 30 requests and
+  completed under both constrained policies at score
+  losses of 0.080 and 0.319. Clean output completed
+  under every policy at zero score loss. Removing the
+  closing tokens from the candidate lists failed every
+  policy: viability stalled on all 30 requests instead of
+  dead ending, because pruning cannot invent a token the
+  model never offers. Nothing ran on a GPU, and the
+  module says so.
+- 595 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.18.0 - 2026-12-30
 
 Prefix-aware request routing contracts for multi-replica

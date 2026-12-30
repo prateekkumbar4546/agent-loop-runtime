@@ -52,6 +52,17 @@ from .fallbacks import (
     FallbackPolicy,
     FallbackStep,
 )
+from .grammar_decoding import (
+    GRAMMAR_POLICIES,
+    DecodingRequest,
+    Grammar,
+    GrammarDecodingContract,
+    GrammarDecodingPlan,
+    GrammarDecodingPlanner,
+    GrammarPolicyChoice,
+    GrammarReport,
+    PlannedDecoding,
+)
 from .guardrails import (
     GuardrailConfig,
     GuardrailState,
@@ -153,7 +164,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 
 __all__ = [
     "Action",
@@ -279,6 +290,15 @@ __all__ = [
     "PagedBlockPlanner",
     "PagedBlockReport",
     "PagedModeChoice",
+    "GRAMMAR_POLICIES",
+    "DecodingRequest",
+    "Grammar",
+    "GrammarDecodingContract",
+    "GrammarDecodingPlan",
+    "GrammarDecodingPlanner",
+    "GrammarPolicyChoice",
+    "GrammarReport",
+    "PlannedDecoding",
     "ROUTING_POLICIES",
     "PlannedRoute",
     "PrefixRoutingContract",

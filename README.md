@@ -13,7 +13,8 @@ continuous batching admission fairness contracts, and
 prefill and decode disaggregation KV transfer contracts, and
 paged attention block table copy-on-write fork contracts, and
 prefix-aware request routing contracts for multi-replica
-inference serving, guardrails including per-tool circuit breakers and
+inference serving, grammar constrained decoding contracts
+with budget aware viability pruning, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -68,6 +69,8 @@ python3 eval/run_paged_blocks_eval.py
 python3 examples/run_paged_blocks_example.py
 python3 eval/run_prefix_routing_eval.py
 python3 examples/run_prefix_routing_example.py
+python3 eval/run_grammar_decoding_eval.py
+python3 examples/run_grammar_decoding_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1696,6 +1699,116 @@ a comparison between routing policies under one stated
 model and as a deployment gate, not as a latency
 prediction.
 
+## Grammar constrained decoding contracts
+
+Structured output fails three ways, and only two are fixed
+by the usual token mask. A model can emit a token the
+grammar forbids at this position, it can end the output
+early from a state that is not accepting, and it can walk
+one locally legal token at a time into a corner it cannot
+finish from: opening one more nested array, or adding one
+more element, when the tokens left in the output budget no
+longer cover the closing tokens the grammar now requires.
+Masking fixes the first two by construction and does
+nothing for the third, because every token on the way into
+the corner was legal. `GrammarDecodingPlanner` prices that
+trade before deployment. It is accounting, not serving: no
+model, no GPU, and no network. The caller supplies a
+deterministic automaton over whole tokens, an end of
+sequence token, and requests carrying per step candidate
+tokens with caller scores and an output budget that
+includes end of sequence.
+
+```python
+from agent_loop_runtime import (DecodingRequest, Grammar,
+    GrammarDecodingContract, GrammarDecodingPlanner)
+grammar = Grammar("start", ("done",), (("start", "a", "mid"),
+    ("mid", "b", "mid"), ("mid", "c", "done")))
+planner = GrammarDecodingPlanner(grammar)
+vocab = ("a", "b", "c", "<eos>")
+def step(preferred):
+    return tuple((t, 0.0 if t == preferred else -1.0)
+                 for t in vocab)
+requests = [DecodingRequest(f"request-{i}",
+    tuple(step(t) for t in ("a",) + ("b",) * 10
+          + ("c", "<eos>")), max_tokens=6) for i in range(30)]
+contract = GrammarDecodingContract(min_valid_fraction=0.95,
+    max_dead_end_requests=0,
+    max_mean_score_loss_per_token=0.60)
+for policy in ("unconstrained", "masked", "viable"):
+    plan = planner.plan(requests, policy=policy)
+    print(policy, round(plan.valid_fraction, 3),
+          plan.dead_end_requests,
+          round(plan.mean_tokens_emitted, 1),
+          round(plan.mean_score_loss_per_token, 3),
+          contract.check(plan).passed)
+# unconstrained 0.0 30 5.0 0.0 False
+# masked 0.0 30 5.0 0.0 False
+# viable 1.0 0 6.0 0.333 True
+print(planner.choose_policy(requests, contract=contract).policy)
+# viable
+```
+
+Three policies replay the same requests with greedy
+choice. `unconstrained` picks the highest scored candidate
+at every step. `masked` first removes candidates with no
+transition from the current state, and removes end of
+sequence unless the state is accepting, so it never emits
+an invalid token or stops early, and can still enter a
+dead end or stall when no offered candidate is legal.
+`viable` is masking with a budget aware lookahead: a
+candidate survives only when the state it leads to can
+still reach acceptance and emit end of sequence inside the
+tokens remaining after this step, using exact shortest
+distances to acceptance from a reverse breadth first
+search over the automaton. When the budget tightens to
+exactly the shortest completion, only tokens on a shortest
+path survive, so the policy is forced to close what it
+opened. In the example above the model prefers the loop
+token `b` forever inside a 6 token budget: masked decoding
+follows legal tokens into a dead end on all 30 requests,
+while viability prunes the loop in time and completes all
+30 at a mean score loss of 0.333 per token.
+
+Every request ends in one recorded outcome:
+`completed_valid`, `invalid_token`, `premature_eos`,
+`dead_end` (a legal token after which the shortest
+completion no longer fits, with the remaining tokens a
+real server would have wasted), `no_allowed_candidate`
+(masking or pruning removed every offered candidate, which
+is how a missing closing token shows up),
+`truncated_max_tokens`, or `stream_exhausted`. Plans
+report valid fraction, each failure count, mean tokens
+emitted, score loss per emitted token against the top
+candidate, mean allowed vocabulary fraction, forced steps
+where one offered candidate survived, and doomed remaining
+tokens, with JSON via `to_dict()`.
+`GrammarDecodingContract` bounds valid fraction from below
+and invalid tokens, dead ends, stalled requests, and mean
+score loss from above, names every bound that broke, and
+rejects an empty contract, because a gate that cannot fail
+is decoration. `choose_policy` keeps policies passing the
+contract and picks the highest valid fraction, then the
+lowest score loss, then the earlier candidate, returning
+no policy when none pass.
+
+The limits are plain. The grammar is a deterministic
+automaton over whole caller tokens, so nesting depth is
+whatever the caller unrolls into states and tokenizer
+splits below the grammar symbol are not modelled.
+Candidate scores are a fixed per step table that does not
+react to earlier picks, choice is greedy only, and score
+loss is in caller score units, not a quality measurement.
+Viability is exact for the automaton and the budget, but
+it assumes completion tokens will actually be offered in
+later steps; when they are not, the request stalls instead
+of completing. Mask cost is allowed vocabulary fraction,
+not kernel time, and batching, mask caching, jump forward
+decoding, and retry or repair after failure are not
+modelled. Read the numbers as a comparison between
+decoding policies under one stated model and as a
+deployment gate, not as a serving measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -2576,6 +2689,58 @@ because they never route on a belief, and still hit
 least of all at 0.046. Nothing ran on a GPU, and the
 module says so.
 
+## Evaluation: grammar constrained decoding contracts
+
+`eval/run_grammar_decoding_eval.py` replays each seeded
+family under unconstrained, masked, and viable decoding
+against one JSON shaped grammar unrolled to two nested
+array levels. Candidate scores are scenario inputs with
+seeded jitter, not measurements: each step offers the
+whole vocabulary unless a family removes tokens, the
+preferred token scores near 0, the runner up near -0.4,
+closing tokens near -1.2 in the loop families, and the
+rest near -3, with 30 requests per scenario. The contract
+bounds valid fraction at least 0.95, invalid token, dead
+end, and stalled requests at 0, and mean score loss per
+token at most 0.60.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Valid unconstrained | Valid masked | Valid viable | Invalid unconstrained | Premature unconstrained | Dead end masked | Dead end viable | Stalled viable | Score loss masked | Score loss viable | Tokens masked | Tokens viable | Pass unconstrained | Pass masked | Pass viable | Chosen | Chosen viable | Chosen masked |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| clean_json | 1.000 | 1.000 | 1.000 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.000 | 0.000 | 10.0 | 10.0 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 0.00 |
+| invalid_top_token | 0.000 | 1.000 | 1.000 | 30.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.080 | 0.080 | 10.0 | 10.0 | 0.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 |
+| premature_eos | 0.000 | 1.000 | 1.000 | 0.0 | 30.0 | 0.0 | 0.0 | 0.0 | 0.319 | 0.319 | 10.0 | 10.0 | 0.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 |
+| nested_loop_budget | 0.000 | 0.000 | 1.000 | 0.0 | 0.0 | 30.0 | 0.0 | 0.0 | 0.000 | 0.318 | 13.0 | 16.0 | 0.00 | 0.00 | 1.00 | 1.00 | 1.00 | 0.00 |
+| missing_closer | 0.000 | 0.000 | 0.000 | 0.0 | 0.0 | 30.0 | 0.0 | 30.0 | 0.000 | 0.000 | 13.0 | 12.0 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+
+Read the loop row first. In the nested loop family every
+token masked decoding picks is legal, and it still dead
+ends on all 30 requests per scenario at 13.0 mean tokens,
+because it keeps adding array elements until the closing
+tokens no longer fit the 16 token budget. Viability
+pruning completes every request, using the full 16.0
+tokens and paying 0.318 mean score loss per token for
+overruling the model near the end. Unconstrained fails
+the same way as masked there, which isolates the gain to
+the budget lookahead rather than the mask. The mask earns
+its keep in the two families above it: unconstrained
+emits an invalid token on all 30 requests in one and
+stops early on all 30 in the other, while both
+constrained policies complete everything at score losses
+of 0.080 and 0.319. Clean output is the false positive
+check: all three policies complete every request at zero
+score loss, so constraint costs nothing when the model
+already obeys the grammar, and the chooser picks
+unconstrained on the tie. The missing closer family
+passes under no policy: with the closing bracket and
+brace removed from the candidate lists, viability stalls
+on all 30 requests instead of dead ending, but stalled is
+still failed. Pruning cannot invent a token the model
+never offers, and that family needs a candidate source
+that offers the closer, not a better mask. Nothing ran on
+a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -2617,6 +2782,10 @@ agent_loop_runtime/
                   prefix-aware request routing contracts,
                   cache affinity with a backlog bound,
                   stale router view accounting
+  grammar_decoding.py
+                  grammar constrained decoding contracts,
+                  token masking, budget aware viability
+                  pruning, dead end accounting
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -2643,6 +2812,8 @@ agent_loop_runtime/
                   seeded paged block fork eval
   prefix_routing_eval.py
                   seeded prefix routing eval
+  grammar_decoding_eval.py
+                  seeded grammar decoding eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -2675,11 +2846,21 @@ eval/run_paged_blocks_eval.py
 examples/run_paged_blocks_example.py
 eval/run_prefix_routing_eval.py
 examples/run_prefix_routing_example.py
+eval/run_grammar_decoding_eval.py
+examples/run_grammar_decoding_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Grammar decoding planning is accounting under a stated
+  automaton model, not a serving measurement. Whole caller
+  tokens with nesting unrolled into states, fixed per step
+  candidate scores that do not react to earlier picks,
+  greedy choice only, score loss in caller units, and
+  viability that assumes completion tokens will be offered
+  later. Mask cost is allowed vocabulary fraction, not
+  kernel time.
 - Prefix routing planning is accounting under a stated
   replica model, not a serving measurement. One prefix
   per request matched by caller id, one fixed token rate
