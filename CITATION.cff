@@ -7,7 +7,7 @@ authors:
     given-names: Prateek Kumar
     orcid: "https://orcid.org/0009-0004-3194-6672"
   - name: "agent-loop-runtime contributors"
-version: 0.17.0
+version: 0.18.0
 date-released: 2026-12-30
 license: MIT
 keywords:
@@ -33,6 +33,10 @@ keywords:
   - block table
   - copy-on-write
   - reference counting
+  - prefix routing
+  - cache affinity
+  - load balancing
+  - stale cache view
   - prefill decode disaggregation
   - starvation
   - budgets
@@ -47,7 +51,7 @@ abstract: >-
   planning with reuse and cost accounting, KV cache capacity
   and admission planning, speculative decoding acceptance
   contracts, chunked prefill scheduling and latency contracts, KV cache preemption recovery contracts, LoRA adapter swap contracts, prefix KV cache reuse safety
-  contracts, continuous batching admission fairness contracts, prefill and decode disaggregation KV transfer contracts, paged attention block table copy-on-write fork contracts,
+  contracts, continuous batching admission fairness contracts, prefill and decode disaggregation KV transfer contracts, paged attention block table copy-on-write fork contracts, prefix-aware request routing contracts for multi-replica inference serving,
   allowlist,
   retry, circuit-breaker, rate-limit, loop-detection, and no-progress
   guardrails, a failure taxonomy, trace recording with replay, and

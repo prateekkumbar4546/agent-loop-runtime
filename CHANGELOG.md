@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.18.0 - 2026-12-30
+
+Prefix-aware request routing contracts for multi-replica
+inference serving. Prefix reuse, paged blocks, and
+admission said what one replica cache holds, but not
+which replica a request should go to when several hold
+different prefixes. Pure cache affinity maximises hits
+and lets a hot shared prefix pin the load to one
+replica until queueing delay eats the prefill saving;
+load-only routing spreads evenly and recomputes
+prefixes neighbours already hold.
+
+- New `PrefixRoutingPlanner`, `Replica`,
+  `RoutingRequest`, and `PrefixRoutingContract` in
+  `prefix_routing.py`, pure Python accounting with no
+  model, GPU, or network. Each replica holds a prefix
+  cache with token capacity and least recently used
+  eviction; cached prefix tokens skip prefill, a miss
+  inserts the full prefix, and a prefix larger than the
+  cache is never admitted. Four policies replay the
+  same stream: `round_robin`, `least_loaded` by queued
+  backlog tokens with idle ties spread by request
+  count, `cache_affinity` by longest believed match,
+  and `bounded_affinity`, which routes to a holder only
+  within a caller backlog slack of the least loaded
+  replica and otherwise accepts the recompute and
+  plants the prefix elsewhere. Latency is queue wait
+  plus service at a fixed caller token rate. A router
+  view refreshed only every N requests makes insertions
+  and evictions invisible inside the window, and a
+  request routed to a believed holder that no longer
+  holds the prefix counts as a stale route. Plans
+  report hit token fraction, prefill tokens computed,
+  stale routes, mean and p95 latency, largest replica
+  share, a Jain index over replica busy tokens, SLO
+  violations, and evictions. Contracts bound hit
+  fraction, p95 latency, replica share, and stale route
+  fraction, reject an empty contract, name every broken
+  bound, and policy choice returns no policy when none
+  pass. Batching, decode, partial overlap between
+  prefixes, and time based advertisement lag are not
+  modelled, and the module says so.
+- New example, `examples/run_prefix_routing_example.py`,
+  and seeded eval, `eval/run_prefix_routing_eval.py`
+  (seed 42, 10 scenarios per family, contract hit
+  fraction at least 0.80, p95 at most 0.25 seconds,
+  replica share at most 0.50, stale route fraction at
+  most 0.05): under a hot shared prefix pure affinity
+  hit 1.000 of prefix tokens and failed every scenario
+  at p95 1.536 seconds and 0.740 replica share, while
+  bounded affinity traded 0.014 of hit fraction for
+  p95 0.095 seconds and was the only policy to pass.
+  Uniform seeded prefixes hit 1.000 under affinity
+  against 0.488 for round robin. Cold start was the
+  honest loss for the leash: bounded affinity was worse
+  on hit fraction (0.959 against 0.968) and p95 (0.074
+  against 0.058), and pure affinity was chosen. Small
+  cache churn passed under no policy, affinity hitting
+  0.319 against 0.082 for round robin. A router view
+  refreshed every 25 requests produced 29.5 stale
+  routes per scenario under affinity and cut its hit
+  fraction to 0.116 against 0.200 under a fresh view
+  on the same streams. Nothing ran on a GPU, and the
+  module says so.
+- 560 unit tests, standard library only, Python 3.10 and newer.
+
 ## 0.17.0 - 2026-12-30
 
 Paged attention block table copy-on-write fork contracts.

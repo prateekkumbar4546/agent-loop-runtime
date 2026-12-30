@@ -117,6 +117,17 @@ from .prefix_reuse import (
     ReuseRequest,
     ReuseSegment,
 )
+from .prefix_routing import (
+    ROUTING_POLICIES,
+    PlannedRoute,
+    PrefixRoutingContract,
+    PrefixRoutingPlan,
+    PrefixRoutingPlanner,
+    Replica,
+    RoutingPolicyChoice,
+    RoutingReport,
+    RoutingRequest,
+)
 from .preemption import (
     PlannedSequence,
     PolicyChoice,
@@ -142,7 +153,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 
 __all__ = [
     "Action",
@@ -268,4 +279,13 @@ __all__ = [
     "PagedBlockPlanner",
     "PagedBlockReport",
     "PagedModeChoice",
+    "ROUTING_POLICIES",
+    "PlannedRoute",
+    "PrefixRoutingContract",
+    "PrefixRoutingPlan",
+    "PrefixRoutingPlanner",
+    "Replica",
+    "RoutingPolicyChoice",
+    "RoutingReport",
+    "RoutingRequest",
 ]

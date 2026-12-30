@@ -11,7 +11,8 @@ preemption recovery contracts, LoRA adapter swap
 contracts, prefix KV cache reuse safety contracts, and
 continuous batching admission fairness contracts, and
 prefill and decode disaggregation KV transfer contracts, and
-paged attention block table copy-on-write fork contracts for
+paged attention block table copy-on-write fork contracts, and
+prefix-aware request routing contracts for multi-replica
 inference serving, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -65,6 +66,8 @@ python3 eval/run_kv_transfer_eval.py
 python3 examples/run_kv_transfer_example.py
 python3 eval/run_paged_blocks_eval.py
 python3 examples/run_paged_blocks_example.py
+python3 eval/run_prefix_routing_eval.py
+python3 examples/run_prefix_routing_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1556,6 +1559,143 @@ share blocks here. Read the numbers as a comparison
 between fork modes under one stated model and as a
 deployment gate, not as a serving measurement.
 
+## Prefix-aware request routing contracts
+
+When several replicas serve the same model, each one
+holds its own prefix key-value cache, and a request is
+cheaper on a replica that already caches its prompt
+prefix: those tokens skip prefill. Routing is where that
+saving is won or lost. Send every request to the cache
+holder and a hot shared prefix, one system prompt behind
+most of the traffic, pins the load to one replica while
+the rest idle, so queueing delay eats the prefill saving
+and then some. Ignore the caches and spread the load
+evenly, and every replica recomputes prefixes its
+neighbours already hold. `PrefixRoutingPlanner` prices
+that trade before deployment. It is accounting, not
+serving: no model, no GPU, and no network. The caller
+describes each replica (cache capacity in tokens, a
+fixed token processing rate, prefixes already resident)
+and a request stream in arrival order, each request
+naming a prefix, its token length, and the new uncached
+tokens behind it.
+
+```python
+from agent_loop_runtime import (
+    PrefixRoutingContract, PrefixRoutingPlanner, Replica,
+    RoutingRequest)
+seeds = [[("hot", 2048)] + [(f"prefix-{j}", 1024) for j in range(3)],
+         [(f"prefix-{j}", 1024) for j in range(3, 7)],
+         [(f"prefix-{j}", 1024) for j in range(7, 11)],
+         [(f"prefix-{j}", 1024) for j in range(11, 14)]]
+planner = PrefixRoutingPlanner(
+    [Replica(f"replica-{i}", 8192, 20_000,
+             initial_prefixes=tuple(seeds[i])) for i in range(4)],
+    bounded_affinity_slack_tokens=1024)
+requests = []
+cold = 0
+for index in range(300):
+    if index % 10 < 7:
+        prefix_id, prefix_tokens = "hot", 2048
+    else:
+        prefix_id, prefix_tokens = f"prefix-{cold % 14}", 1024
+        cold += 1
+    requests.append(RoutingRequest(
+        f"request-{index}", index * 0.004, prefix_id,
+        prefix_tokens, 256))
+contract = PrefixRoutingContract(
+    min_hit_token_fraction=0.80, max_p95_latency_seconds=0.25,
+    max_replica_share=0.50, max_stale_route_fraction=0.05)
+for policy in ("round_robin", "least_loaded", "cache_affinity",
+               "bounded_affinity"):
+    plan = planner.plan(requests, policy=policy)
+    print(policy, round(plan.hit_token_fraction, 3),
+          plan.prefill_tokens_computed,
+          round(plan.p95_latency_seconds, 3),
+          round(plan.max_replica_share, 3),
+          contract.check(plan).passed)
+# round_robin 0.824 168960 1.187 0.25 False
+# least_loaded 0.875 142336 0.553 0.297 False
+# cache_affinity 1.0 76800 1.641 0.77 False
+# bounded_affinity 0.975 90112 0.108 0.307 True
+print(planner.choose_policy(requests, contract=contract).policy)
+# bounded_affinity
+```
+
+Four policies replay the same stream. `round_robin`
+cycles replicas ignoring cache and load. `least_loaded`
+picks the smallest queued backlog in tokens, ties
+breaking toward the replica that has served fewest
+requests so an idle system spreads instead of pinning to
+the first replica. `cache_affinity` picks the replica
+believed to cache the longest match for the prefix,
+breaking ties toward the smallest backlog, and falls
+back to least loaded when no replica holds it.
+`bounded_affinity` is cache affinity with a leash: it
+routes to a believed holder only when that holder
+backlog is within a caller slack in queued tokens of
+the least loaded replica, choosing the longest match
+among holders inside the bound, and otherwise takes the
+least loaded replica and accepts the recompute, which
+also plants the prefix on a second replica. In the
+example above pure affinity keeps a perfect hit rate
+and fails anyway: p95 latency 1.641 seconds at a 0.77
+replica share, because seven requests in ten queue
+behind one replica. Bounded affinity gives up 0.025 of
+hit fraction planting the hot prefix elsewhere and
+brings p95 to 0.108 seconds.
+
+On the chosen replica, cached prefix tokens skip
+prefill; a partial match skips only the cached length.
+On a miss the full prefix is inserted, evicting least
+recently used prefixes until it fits, and a prefix
+larger than the whole cache is never admitted and
+evicts nothing. Work tokens are recomputed prefix
+tokens plus new tokens, processed first come first
+served at the replica rate, so latency is queue wait
+plus service. The router view can lag the caches: with
+`router_view_refresh_requests` above 1 the router
+believes a snapshot taken before every Nth request, and
+insertions and evictions inside the window are
+invisible in both directions. A request an affinity
+policy routes to a believed holder whose actual cached
+length is shorter than believed is a stale route: it
+pays the recompute the router thought it was avoiding.
+Plans report hit token fraction, prefill tokens
+computed, stale routes, mean and p95 latency (nearest
+rank), largest replica share, a Jain fairness index
+over replica busy tokens, SLO violations when a bound
+is supplied, and evictions, with JSON via `to_dict()`.
+`PrefixRoutingContract` bounds hit fraction from below
+and p95 latency, replica share, and stale route
+fraction from above, names every bound that broke, and
+rejects an empty contract, because a gate that cannot
+fail is decoration. `choose_policy` keeps policies
+passing the contract and picks the fewest prefill
+tokens, then the lowest p95, then the earlier
+candidate, returning no policy when none pass. A
+contract that bounds only hit fraction can pick pure
+cache affinity under a hot prefix and ship the queue
+with it, which is why the eval contract bounds share
+and p95 too.
+
+The limits are plain. One prefix per request matched by
+caller id, so partial overlap between different
+prefixes earns no credit. Service is one fixed token
+rate per replica with a first come first served queue:
+batching, chunked prefill, decode, and attention cost
+growing with context are not modelled, and the rate is
+a caller input to measure. Backlog is queued tokens, so
+replicas with different rates are compared in tokens,
+not seconds. The stale view is a periodic snapshot,
+where real advertisement lag is time based and per
+replica. Insertion happens even when the request queues
+behind a long backlog, and eviction is strict least
+recently used over whole prefixes. Read the numbers as
+a comparison between routing policies under one stated
+model and as a deployment gate, not as a latency
+prediction.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -2380,6 +2520,62 @@ deciding term. Churn cycles return every block with zero
 leaks under copy-on-write. Nothing ran on a GPU, and the
 module says so.
 
+## Evaluation: prefix-aware routing contracts
+
+`eval/run_prefix_routing_eval.py` replays each seeded
+stream under round_robin, least_loaded, cache_affinity,
+and bounded_affinity routing. Shapes are scenario inputs
+with seeded jitter, not measurements: four replicas at
+20000 tokens per second, bounded affinity slack of 1024
+queued tokens, prefixes of 1024 tokens unless a family
+says otherwise. The contract bounds hit token fraction
+at least 0.80, p95 latency at most 0.25 seconds,
+replica share at most 0.50, and stale route fraction at
+most 0.05. The fresh view column reruns cache affinity
+on the same stream with a router view refreshed before
+every request, which only differs from the affinity
+column in the stale family.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Hit rr | Hit least | Hit affinity | Hit bounded | Hit affinity fresh view | Prefill rr | Prefill least | Prefill affinity | Prefill bounded | p95 rr | p95 least | p95 affinity | p95 bounded | Share affinity | Share bounded | Stale affinity | Stale bounded | Evictions affinity | Pass rr | Pass least | Pass affinity | Pass bounded | Chosen | Chosen bounded | Chosen affinity |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| uniform_prefixes | 0.488 | 0.479 | 1.000 | 1.000 | 1.000 | 156224 | 158682 | 30682 | 30682 | 0.139 | 0.078 | 0.006 | 0.006 | 0.282 | 0.282 | 0.0 | 0.0 | 0 | 0.00 | 0.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 |
+| hot_shared_prefix | 0.878 | 0.876 | 1.000 | 0.986 | 1.000 | 138854 | 139878 | 76288 | 83456 | 0.642 | 0.547 | 1.536 | 0.095 | 0.740 | 0.263 | 0.0 | 0.0 | 0 | 0.00 | 0.00 | 0.00 | 1.00 | 1.00 | 1.00 | 0.00 |
+| cold_start | 0.872 | 0.872 | 0.968 | 0.959 | 0.968 | 64730 | 64730 | 40154 | 42509 | 0.203 | 0.193 | 0.058 | 0.074 | 0.285 | 0.281 | 0.0 | 0.0 | 0 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 |
+| small_cache_churn | 0.082 | 0.083 | 0.319 | 0.296 | 0.319 | 253030 | 252723 | 195482 | 201011 | 0.822 | 0.796 | 0.170 | 0.212 | 0.265 | 0.263 | 0.0 | 0.0 | 153 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+| stale_routing_view | 0.046 | 0.046 | 0.116 | 0.113 | 0.200 | 265792 | 265792 | 248589 | 249306 | 0.058 | 0.058 | 0.077 | 0.072 | 0.252 | 0.252 | 29.5 | 29.1 | 213 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 |
+
+Read the hot prefix row first. Pure cache affinity hits
+1.000 of prefix tokens and still fails the contract in
+every scenario: p95 latency 1.536 seconds and a 0.740
+replica share, because the hot prefix lives on one
+replica and affinity sends it everything. Bounded
+affinity trades 0.014 of hit fraction for p95 of 0.095
+seconds and is the only policy that passes. Round robin
+and least loaded plant the hot prefix everywhere but
+recompute colder prefixes often enough to queue on
+misses, p95 0.642 and 0.547 seconds. In the uniform
+family affinity and bounded affinity hit everything, by
+construction of the seeding, while load-only routing
+hits under half. Cold start is the honest loss for the
+leash: bounded affinity is worse than pure affinity on
+both hit fraction (0.959 against 0.968) and p95 (0.074
+against 0.058), because early diversions plant
+duplicates before any queue worth avoiding exists, and
+the chooser picks pure affinity there. Small cache
+churn passes under no policy: affinity triples the
+load-only hit rate, 0.319 against 0.082, and still
+misses the 0.80 bound by a wide margin, which needs
+capacity or admission control rather than a router. In
+the stale view family affinity records 29.5 stale
+routes per scenario and its hit fraction falls to 0.116
+against 0.200 for the same stream under a fresh view;
+round robin and least loaded record no stale routes
+because they never route on a belief, and still hit
+least of all at 0.046. Nothing ran on a GPU, and the
+module says so.
+
 ## Project layout
 
 ```
@@ -2417,6 +2613,10 @@ agent_loop_runtime/
   paged_blocks.py paged attention block table copy-on-write
                   fork contracts, reference counting,
                   atomic allocation, corruption audit
+  prefix_routing.py
+                  prefix-aware request routing contracts,
+                  cache affinity with a backlog bound,
+                  stale router view accounting
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -2441,6 +2641,8 @@ agent_loop_runtime/
                   seeded KV transfer eval
   paged_blocks_eval.py
                   seeded paged block fork eval
+  prefix_routing_eval.py
+                  seeded prefix routing eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -2471,11 +2673,21 @@ eval/run_kv_transfer_eval.py
 examples/run_kv_transfer_example.py
 eval/run_paged_blocks_eval.py
 examples/run_paged_blocks_example.py
+eval/run_prefix_routing_eval.py
+examples/run_prefix_routing_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Prefix routing planning is accounting under a stated
+  replica model, not a serving measurement. One prefix
+  per request matched by caller id, one fixed token rate
+  and first come first served queue per replica, no
+  batching, chunked prefill, or decode, backlog compared
+  in queued tokens rather than seconds, a periodic
+  snapshot stale view, and strict least recently used
+  eviction over whole prefixes.
 - Paged block fork planning is accounting under a stated
   block model, not a serving measurement. One pool, one
   block size, append only sequences, token ids standing in
