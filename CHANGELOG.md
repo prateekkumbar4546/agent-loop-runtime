@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.24.0 - 2026-12-31
+
+Tensor parallel KV shard consistency contracts. Tensor
+parallelism splits attention heads across ranks, and the
+split is clean only when the KV head count divides by the
+tensor parallel degree. Grouped query attention breaks
+that in practice: 4 KV heads on 8 ranks has no even split,
+uneven shards idle half the ranks, padding balances slot
+counts with dummy heads, and replicating heads balances
+ranks with extra KV copies that must stay identical, with
+nothing in the collective able to notice a stale copy
+because the shapes still match.
+
+- New `TPShardPlanner`, `TPShardContract`,
+  `TPShardRequest`, `RankReport`, and
+  `verify_rank_reports` in `tp_shard.py`, pure Python
+  accounting and verification with no model, GPU, or
+  network. Callers supply KV heads, tensor parallel
+  degree, layers, head dimension, dtype bytes, and token
+  count. Three policies replay the same shape: uneven
+  shards differing by at most one head with contiguous or
+  interleaved placement, padding with dummy slots to the
+  next multiple of the degree, and replicating the lowest
+  heads to fill the ranks. Plans report slots, dummy
+  slots, replicated copies, hottest rank load against the
+  mean slot load, idle ranks, wasted slot fraction,
+  replication overhead, per rank KV bytes, and total KV
+  bytes against the single copy ideal, with the byte
+  ratio computed from slots so it holds at zero tokens.
+  Contracts bound imbalance, wasted slots, replication
+  overhead, idle ranks, and total byte ratio, reject an
+  empty contract, name every broken bound, and policy
+  choice picks the cheapest passing cache, returning no
+  policy when none pass. `verify_rank_reports` audits
+  rank reports carrying epoch, held head ids, per head
+  checksums, and per sequence lengths against the plan,
+  failing by name on missing, duplicated, or unknown rank
+  reports, stale epoch, head set mismatch, head gaps,
+  excess copies, replica checksum disagreement, and
+  sequence length divergence or loss, reading unknown on
+  thin evidence. Limits stated in the module: head count
+  is the load proxy with no query grouping, sequence
+  skew, kernel efficiency, or collective latency, KV
+  bytes assume every rank holds every sequence with no
+  paging or prefix sharing, checksums catch disagreement
+  between copies and not corruption inside a unique head,
+  and resharding cost is out of scope.
+- New example, `examples/run_tp_shard_example.py`, and
+  seeded eval, `eval/run_tp_shard_eval.py` (seed 42, 10
+  scenarios per family): divisible 32 KV heads passed
+  every policy at imbalance 1.0000; grouped query 4 KV
+  heads on 8 ranks passed no policy, uneven at imbalance
+  2.0000 with 4 idle ranks, padding wasting 0.5000 of
+  slots, replication at overhead 1.0000; multi query 1 KV
+  head passed none at uneven imbalance 5.6000; prime 17
+  heads and large uneven 40 heads passed with replication
+  overhead 0.3176 and 0.1100. Seeded fault injection into
+  clean rank reports failed every injected fault in every
+  scenario (stale epoch, missing rank, duplicate report,
+  dropped head, replica checksum drift, sequence length
+  divergence, missing sequence) with clean reports
+  passing. 40 new tests, 789 total.
+
 ## 0.23.0 - 2026-12-31
 
 Mixture of experts routing and capacity contracts. A

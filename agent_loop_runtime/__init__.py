@@ -214,9 +214,24 @@ from .runtime import (
     StopReason,
 )
 from .tools import ToolRegistry, ToolSpec, validate_value
+from .tp_shard import (
+    PLACEMENTS,
+    TP_SHARD_POLICIES,
+    PlannedTPShard,
+    RankReport,
+    RankShard,
+    ShardVerification,
+    TPShardContract,
+    TPShardPlan,
+    TPShardPlanner,
+    TPShardPolicyChoice,
+    TPShardReport,
+    TPShardRequest,
+    verify_rank_reports,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.23.0"
+__version__ = "0.24.0"
 
 __all__ = [
     "Action",
@@ -404,4 +419,17 @@ __all__ = [
     "RoutingVerification",
     "expert_capacity",
     "verify_routing",
+    "PLACEMENTS",
+    "TP_SHARD_POLICIES",
+    "PlannedTPShard",
+    "RankReport",
+    "RankShard",
+    "ShardVerification",
+    "TPShardContract",
+    "TPShardPlan",
+    "TPShardPlanner",
+    "TPShardPolicyChoice",
+    "TPShardReport",
+    "TPShardRequest",
+    "verify_rank_reports",
 ]

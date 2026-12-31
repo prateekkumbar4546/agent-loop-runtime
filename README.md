@@ -18,7 +18,8 @@ with budget aware viability pruning, KV cache quantization
 scale and rounding contracts, attention sink and sliding
 window KV eviction contracts, tool call idempotency and
 replay guard contracts, mixture of experts routing and
-capacity contracts, guardrails including per-tool circuit breakers and
+capacity contracts, tensor parallel KV shard consistency
+contracts, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -83,6 +84,8 @@ python3 eval/run_idempotency_eval.py
 python3 examples/run_idempotency_example.py
 python3 eval/run_moe_routing_eval.py
 python3 examples/run_moe_routing_example.py
+python3 eval/run_tp_shard_eval.py
+python3 examples/run_tp_shard_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2156,6 +2159,89 @@ a comparison between routing rules under one stated
 score shape and as a deployment gate, not as a serving
 measurement.
 
+## Tensor parallel KV shard consistency contracts
+
+Tensor parallelism splits attention heads across ranks so
+each rank stores only its shard of the KV cache. The split
+is clean only when the KV head count divides by the tensor
+parallel degree, and grouped query attention breaks that
+in practice: 4 KV heads on 8 ranks, or 17 KV heads on 4
+ranks, has no even split. Uneven shards keep one copy of
+every head and let the rank with the extra head, or the
+only head, set the step time while lighter ranks wait at
+the collective. Padding to the next multiple balances slot
+counts with dummy heads that hold no real keys.
+Replicating heads balances ranks with real work and
+creates extra KV copies that must stay identical: a
+replica that misses an append, or survives a reshard with
+a stale copy, serves attention from a cache nobody else
+agrees with, and the collective cannot notice because the
+shapes still match. `TPShardPlanner` prices the choice
+before deployment. It is accounting and verification, not
+serving: no model, no GPU, and no network. The caller
+supplies KV heads, tensor parallel degree, layers, head
+dimension, dtype bytes, and the token count the cache
+must hold.
+
+Three policies replay the same shape: `uneven` (sizes
+differ by at most one, extra ranks idle when heads are
+fewer than ranks, contiguous or interleaved placement),
+`pad` (dummy slots up to the next multiple of the degree),
+and `replicate` (lowest heads copied up to the next
+multiple). Plans report slots, real heads, dummy slots,
+and replicated copies per rank, hottest rank slot load
+against the mean slot load, idle ranks, wasted slot
+fraction, replication overhead, per rank KV bytes, and
+total KV bytes against the single copy ideal, with the
+byte ratio computed from slots so it holds at any token
+count. `TPShardContract` bounds imbalance, wasted slots,
+replication overhead, idle ranks, and total byte ratio
+from above, names every bound that broke, and rejects an
+empty contract. Policy choice keeps passing policies and
+picks the cheapest total cache first, since the contract
+is the gate on imbalance: a tighter imbalance bound is how
+a caller buys balance with copies.
+
+`verify_rank_reports` audits what ranks claim to hold
+against the plan. Each rank report carries its epoch, the
+head ids it holds, a checksum per held head, and the
+sequence length it holds per sequence. The verifier fails
+by name on a missing, duplicated, or unknown rank report,
+a stale epoch from before a reshard, a head set that does
+not match the plan, a head no rank holds, a head held by
+more ranks than planned, replicated copies whose
+checksums disagree, and sequence lengths that diverge or
+go missing across ranks, the signature of a rank that
+missed an append. Fewer sequences than a caller stated
+minimum reads `unknown` rather than passing by vacuity,
+unless a violation already failed it.
+
+In the seeded eval below, divisible shapes pass every
+policy at imbalance 1.0000, while grouped query attention
+with 4 KV heads on 8 ranks passes none: uneven ran at
+imbalance 2.0000 with 4 idle ranks, padding wasted 0.5000
+of slots, and replication doubled the cache at overhead
+1.0000, past the 0.50 bound. Multi query attention with
+one KV head was worse on every axis. Prime head counts
+and the large uneven split passed, replication overhead
+0.3176 and 0.1100 buying balance where the contract asked
+for it. Seeded fault injection into clean rank reports
+failed every injected fault in every scenario, stale
+epoch, missing rank, duplicate report, dropped head,
+replica checksum drift, and sequence length divergence
+or loss, with clean reports passing. The limits are
+plain: head count is the load proxy, with no query head
+grouping, sequence skew, kernel efficiency, or collective
+latency modelled; KV bytes assume every rank holds every
+sequence with no paging, quantization, or prefix sharing;
+checksums catch disagreement between copies, not a copy
+wrong the same way on every rank or corruption inside a
+unique head with no second copy to compare; and one shape
+and epoch at a time, with no resharding cost or pipeline
+and data parallel interaction. Read the numbers as a
+deployment gate and an audit check, not a serving
+measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3226,6 +3312,53 @@ capacity factor paid for in compute, or more experts,
 and the contract says so by choosing none. Nothing ran
 on a GPU, and the module says so.
 
+## Evaluation: tensor parallel KV shard contracts
+
+`eval/run_tp_shard_eval.py` replays each seeded family
+under all three policies: divisible multi head attention
+(32 KV heads), grouped query attention with 4 KV heads on
+8 ranks, a prime 17 KV heads, multi query attention with
+1 KV head, and a large uneven 40 KV heads, 10 scenarios
+per family at seed 42 with seeded token counts and, within
+a stated set, tensor parallel degrees. Shapes are scenario
+inputs, not measurements from a model. The contract bounds
+load imbalance at 1.25, wasted slots at 0.10, replication
+overhead at 0.50, idle ranks at 0, and total KV bytes at
+1.50 of the single copy ideal. A second seeded pass
+injects one named fault at a time into clean rank reports
+for a replicated 6 KV head, 4 rank plan.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | KV heads | Imbalance uneven | Imbalance pad | Wasted pad | Replication replicate | Idle uneven | Chosen none |
+|---|---|---|---|---|---|---|---|
+| divisible_mha | 32 | 1.0000 | 1.0000 | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+| gqa_few_kv_heads | 4 | 2.0000 | 1.0000 | 0.5000 | 1.0000 | 4.0000 | 1.0000 |
+| prime_heads | 17 | 1.3176 | 1.0000 | 0.2350 | 0.3176 | 0.0000 | 0.0000 |
+| mqa_single_head | 1 | 5.6000 | 1.0000 | 0.8000 | 4.6000 | 4.6000 | 1.0000 |
+| large_uneven | 40 | 1.1100 | 1.0000 | 0.0952 | 0.1100 | 0.0000 | 0.0000 |
+
+Seeded fault injection, fraction of reports the verifier
+failed: clean 0.0000, and stale epoch, missing rank,
+duplicate report, dropped head, replica checksum drift,
+sequence length divergence, and missing sequence each
+1.0000.
+
+Read the grouped query row first. No policy passed in any
+scenario, and that is the honest answer for 4 KV heads on
+8 ranks under these bounds: the fix is a smaller tensor
+parallel degree, more KV heads, or a contract that
+explicitly pays double cache for replication, not a
+different shard rule. Padding balanced every family at
+imbalance 1.0000 and paid for it in wasted slots, 0.5000
+in the grouped query family and 0.8000 for multi query,
+which is why wasted slots are priced apart from balance.
+Fault injection is synthetic corruption of the report, not
+an observation from a running server, and detection means
+the verifier named a violation, not that a real stale
+replica would announce itself in a report. Nothing ran on
+a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -3283,6 +3416,9 @@ agent_loop_runtime/
   moe_routing.py  mixture of experts routing and capacity
                   contracts, token dropping and rerouting,
                   expert choice, auxiliary loss accounting
+  tp_shard.py     tensor parallel KV shard consistency
+                  contracts, uneven, padded, and replicated
+                  head shards, rank report verification
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3319,6 +3455,8 @@ agent_loop_runtime/
                   seeded idempotency policy eval
   moe_routing_eval.py
                   seeded mixture of experts routing eval
+  tp_shard_eval.py
+                  seeded tensor parallel KV shard eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3361,11 +3499,22 @@ eval/run_idempotency_eval.py
 examples/run_idempotency_example.py
 eval/run_moe_routing_eval.py
 examples/run_moe_routing_example.py
+eval/run_tp_shard_eval.py
+examples/run_tp_shard_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Tensor parallel KV shard planning is accounting under a
+  stated shape, not a serving measurement. Head count is
+  the load proxy with no query head grouping, sequence
+  skew, kernel efficiency, or collective latency modelled,
+  KV bytes assume every rank holds every sequence with no
+  paging, quantization, or prefix sharing, checksums catch
+  disagreement between copies rather than corruption
+  inside a unique head, and resharding cost plus pipeline
+  and data parallel interaction are out of scope.
 - Mixture of experts routing planning is accounting
   under a stated score shape, not a serving measurement.
   Gate mass retained is a proxy for quality, not task
