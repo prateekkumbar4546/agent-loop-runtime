@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.22.0 - 2026-12-31
+
+Tool call idempotency and replay guard contracts. A loop
+retries: a call times out after the downstream system
+applied it, a checkpoint resumes and replays the last
+step, or the model reissues a call whose observation
+never arrived. Loop detection counts repeats after the
+fact and cannot tell a safe retry from a second charge.
+
+- New `IdempotencyLedger`, `IdempotencyContract`,
+  `fingerprint_call`, and `verify_execution_log` in
+  `idempotency.py`, pure Python with caller supplied time
+  and no network. `begin` answers `execute`, `replay`
+  with the stored result, `in_flight` while a first
+  attempt may still be applying its effect, or `conflict`
+  when a key is reused for a different call. The
+  fingerprint is exact, tool plus arguments as canonical
+  JSON, so a near-miss surfaces as a conflict and never
+  replays; only `10` and `10.0` fingerprint alike. A
+  claim abandoned by a crash blocks retries until its
+  lease expires, then a retry takes over with an
+  incremented attempt count; with no lease it blocks
+  forever. Retryable failures release the claim under the
+  same key and fingerprint, non-retryable failures are
+  stored and replayed, completed entries expire after a
+  stated TTL, and eviction under size pressure drops the
+  oldest settled entry and never an in-flight claim,
+  raising instead when every entry is in flight. State
+  is plain JSON for checkpoints, so a resumed run keeps
+  replay protection. `verify_execution_log` audits a
+  recorded log and names duplicate executions, key reuse
+  executed under a different fingerprint, replays with no
+  prior execution, and replayed results that differ from
+  the executed result, reading `unknown` on thin
+  evidence. Limits stated in the module: exactly-once
+  holds only inside the retention window, a takeover
+  after a crash between effect and `complete` can still
+  duplicate unless the downstream accepts the same key,
+  and one ledger instance is one process.
+- New example, `examples/run_idempotency_example.py`, and
+  seeded eval, `eval/run_idempotency_eval.py` (seed 42,
+  10 scenarios per family, 20 logical calls per scenario,
+  60 second lease, 3600 second retention): no guard
+  executed all 1000 retry storm attempts with 800
+  duplicates, key-only replay fixed the storm and
+  answered 200 of 400 key reuse attempts with the wrong
+  result, and the ledger held duplicates and wrong
+  replays at zero in every family, turned key reuse into
+  200 named conflicts, executed all 400 distinct
+  near-miss calls with no false replays, and executed
+  400 of 600 crash and resume attempts against 600 for
+  no guard. Expiry re-executions counted apart from
+  duplicates, 200, as the stated retention limit. 35 new
+  tests, 709 total. Also fixes `__version__`, which lagged
+  one release behind the package version.
+
 ## 0.21.0 - 2026-12-30
 
 Attention sink and sliding window KV eviction contracts.

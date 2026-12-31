@@ -16,7 +16,8 @@ prefix-aware request routing contracts for multi-replica
 inference serving, grammar constrained decoding contracts
 with budget aware viability pruning, KV cache quantization
 scale and rounding contracts, attention sink and sliding
-window KV eviction contracts, guardrails including per-tool circuit breakers and
+window KV eviction contracts, tool call idempotency and
+replay guard contracts, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -77,6 +78,8 @@ python3 eval/run_kv_quant_eval.py
 python3 examples/run_kv_quant_example.py
 python3 eval/run_kv_eviction_eval.py
 python3 examples/run_kv_eviction_example.py
+python3 eval/run_idempotency_eval.py
+python3 examples/run_idempotency_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2007,6 +2010,63 @@ budgets are not modelled. Read the numbers as a comparison
 between eviction rules under one stated mass shape and as
 a deployment gate, not as a serving measurement.
 
+## Tool call idempotency and replay guard contracts
+
+A loop retries: a tool call times out after the downstream
+system already applied it, a checkpoint resumes and replays
+the last step, or the model reissues a call whose
+observation never arrived. Loop detection counts repeats
+after the fact; it cannot tell a safe retry from a second
+charge. `IdempotencyLedger` is the guard consulted before
+execution. The caller assigns each logical call a key, and
+`begin` answers one of four ways: `execute` for a new key,
+`replay` with the stored result for a completed key with
+the same call fingerprint, `in_flight` while a first
+attempt may still be applying its effect, and `conflict`
+when a key is reused for a different call, because
+replaying the first result would silently answer a
+question nobody asked.
+
+The fingerprint is exact, tool name plus arguments as
+canonical JSON, hashed. Case, whitespace, and `"10"`
+versus `10` all change it: for a side effect, a near-miss
+must surface as a conflict, never replay. Only `10` and
+`10.0` fingerprint alike, since checkpoint round trips
+turn one into the other. Crash recovery is explicit: a
+claim abandoned between `begin` and `complete` blocks
+retries until its lease expires, then a retry takes over
+with an incremented attempt count; with no lease it blocks
+forever, the safe default when a duplicate effect is worse
+than a stuck call. A retryable failure releases the claim
+for a fresh attempt under the same key and fingerprint; a
+non-retryable failure is stored and replayed like a
+result. Time is caller supplied on every call, so replaying
+a recorded run reproduces the same decisions, and ledger
+state is plain JSON that rides inside a checkpoint, so a
+resumed run keeps replay protection.
+`verify_execution_log` audits a recorded log after the
+fact and names duplicate executions, key reuse executed
+under a different fingerprint, replays with no prior
+execution, and replayed results that differ from the
+executed result, reading `unknown` on thin evidence.
+
+In the seeded eval below, no guard executed all 1000
+retry storm attempts with 800 duplicates; key-only replay
+fixed the storm and answered 200 of 400 key reuse attempts
+with the wrong result; the ledger held duplicates and
+wrong replays at zero in every family, turned key reuse
+into 200 named conflicts, and executed all 400 distinct
+near-miss calls, so the guard costs no false replays. The
+limits are plain: exactly-once holds only inside the
+retention window, since a retry after TTL expiry or
+eviction executes again, and the ledger is the client half
+of the contract. If the handler applies its effect and
+the process dies before `complete`, a lease takeover
+executes a second time; closing that hole needs the
+downstream system to accept the same idempotency key. One
+ledger instance is one process; shared workers need shared
+storage with atomic claim semantics.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -2986,6 +3046,46 @@ shape that needs the whole cache. Chosen plans saved
 448 MiB per 4 sequence batch at the stated bytes per
 token. Nothing ran on a GPU, and the module says so.
 
+## Evaluation: tool call idempotency contracts
+
+`eval/run_idempotency_eval.py` replays five seeded
+families under three policies: 20 logical calls per
+scenario, 10 scenarios per family, seed 42, a 60 second
+lease and a 3600 second retention window for the ledger.
+Attempt shapes are scenario inputs with seeded amounts,
+not traffic traces. Totals across scenarios:
+
+| Family | Policy | Attempts | Executions | Duplicates | Wrong replays | Conflicts | Replays |
+|---|---|---|---|---|---|---|---|
+| retry_storm | no_guard | 1000 | 1000 | 800 | 0 | 0 | 0 |
+| retry_storm | key_only | 1000 | 200 | 0 | 0 | 0 | 800 |
+| retry_storm | ledger | 1000 | 200 | 0 | 0 | 0 | 800 |
+| key_reuse | no_guard | 400 | 400 | 0 | 0 | 0 | 0 |
+| key_reuse | key_only | 400 | 200 | 0 | 200 | 0 | 200 |
+| key_reuse | ledger | 400 | 200 | 0 | 0 | 200 | 0 |
+| distinct_near_miss | ledger | 400 | 400 | 0 | 0 | 0 | 0 |
+| crash_resume | no_guard | 600 | 600 | 200 | 0 | 0 | 0 |
+| crash_resume | ledger | 600 | 400 | 0 | 0 | 0 | 200 |
+| expiry | ledger | 400 | 400 | 0 | 0 | 0 | 0 |
+
+Read the key reuse row first. Key-only replay is the
+common half-fix and it passes the retry storm, then
+answers every reused key with the first call's result:
+200 wrong replays, each one a silent wrong answer. The
+ledger converts those into 200 named conflicts and zero
+wrong replays, at the cost of the caller fixing its key
+assignment. The distinct near-miss family is the false
+positive check: similar calls under fresh keys all
+executed, 400 of 400, with no replays. In crash and
+resume the ledger executed 400 of 600 attempts (the
+crashed first attempt plus the lease takeover per call)
+and replayed the third attempt, where no guard executed
+all 600. Expiry re-executions, 200, are counted apart
+from duplicates on purpose: a retry after the retention
+window executing again is the stated limit of the design,
+not a guard failure, and sizing the window to the longest
+retry horizon is the caller's job.
+
 ## Project layout
 
 ```
@@ -3037,6 +3137,9 @@ agent_loop_runtime/
   kv_eviction.py  attention sink and sliding window KV
                   eviction contracts, heavy hitter and
                   hybrid policies, retained mass accounting
+  idempotency.py  tool call idempotency and replay guard
+                  contracts, exact call fingerprints, lease
+                  takeover, execution log verification
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3069,6 +3172,8 @@ agent_loop_runtime/
                   seeded KV quantization eval
   kv_eviction_eval.py
                   seeded KV eviction eval
+  idempotency_eval.py
+                  seeded idempotency policy eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3107,11 +3212,19 @@ eval/run_kv_quant_eval.py
 examples/run_kv_quant_example.py
 eval/run_kv_eviction_eval.py
 examples/run_kv_eviction_example.py
+eval/run_idempotency_eval.py
+examples/run_idempotency_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Idempotency holds only inside the retention window: a
+  retry after TTL expiry or eviction executes again, a
+  lease takeover after a crash between effect and
+  `complete` can duplicate the effect unless the
+  downstream system accepts the same key, and one ledger
+  instance is one process, not shared storage.
 - KV eviction planning is accounting under a stated mass
   shape, not a serving measurement. Retained mass is a
   proxy for quality, not perplexity or task score, mass

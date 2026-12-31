@@ -71,6 +71,18 @@ from .guardrails import (
     argument_similarity,
     canonicalize_arguments,
 )
+from .idempotency import (
+    ClaimDecision,
+    ExecutionRecord,
+    ExecutionVerification,
+    IdempotencyContract,
+    IdempotencyLedger,
+    IdempotencyReport,
+    LedgerFullError,
+    LedgerStats,
+    fingerprint_call,
+    verify_execution_log,
+)
 from .kv_capacity import (
     AdmissionPlan,
     AdmittedSequence,
@@ -191,7 +203,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.20.0"
+__version__ = "0.22.0"
 
 __all__ = [
     "Action",
@@ -358,4 +370,14 @@ __all__ = [
     "RoutingPolicyChoice",
     "RoutingReport",
     "RoutingRequest",
+    "ClaimDecision",
+    "ExecutionRecord",
+    "ExecutionVerification",
+    "IdempotencyContract",
+    "IdempotencyLedger",
+    "IdempotencyReport",
+    "LedgerFullError",
+    "LedgerStats",
+    "fingerprint_call",
+    "verify_execution_log",
 ]
