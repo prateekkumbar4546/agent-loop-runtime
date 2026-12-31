@@ -15,7 +15,8 @@ paged attention block table copy-on-write fork contracts, and
 prefix-aware request routing contracts for multi-replica
 inference serving, grammar constrained decoding contracts
 with budget aware viability pruning, KV cache quantization
-scale and rounding contracts, guardrails including per-tool circuit breakers and
+scale and rounding contracts, attention sink and sliding
+window KV eviction contracts, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -72,6 +73,10 @@ python3 eval/run_prefix_routing_eval.py
 python3 examples/run_prefix_routing_example.py
 python3 eval/run_grammar_decoding_eval.py
 python3 examples/run_grammar_decoding_example.py
+python3 eval/run_kv_quant_eval.py
+python3 examples/run_kv_quant_example.py
+python3 eval/run_kv_eviction_eval.py
+python3 examples/run_kv_eviction_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -1936,6 +1941,72 @@ needs is not priced. Read the numbers as a comparison
 between scale placements under one stated model and as a
 deployment gate, not as a serving measurement.
 
+## Attention sink and sliding window KV eviction contracts
+
+A long generation must eventually evict keys and values,
+and each simple rule fails a different shape of attention.
+Keep only the most recent tokens and the first tokens fall
+out, which matters because many models park a large share
+of attention mass on those first tokens, the attention
+sinks, whether or not they carry content; evict them and
+the softmax renormalises over what is left. Keep the sinks
+plus a recent window and a middle token that later queries
+keep returning to, a heavy hitter, falls out of the window
+and is gone. Keep only heavy hitters and no position is
+protected at all. `KVEvictionPlanner` prices the choice
+before deployment. It is accounting, not serving: no
+model, no GPU, and no network. The caller supplies
+cumulative attention mass per token, in token order, plus
+the KV bytes one token costs. Mass is a caller measurement
+or a scenario input, never something the module invents.
+
+Five policies replay the same requests under one token
+budget: `full_cache`, `sliding_window`, `sink_window`
+(the first `sink_tokens` plus the most recent tokens that
+fill the budget), `heavy_hitter` (largest cumulative mass,
+ties toward the more recent token), and
+`sink_heavy_window` (sinks and the recent window
+protected, heavy tokens filling the budget protection
+leaves, so protection is paid for rather than added).
+Plans report retained mass overall and for the worst
+request, sink retention and recent retention as separate
+fractions, because a policy can retain most of the mass
+and still drop every sink, retained and saved bytes
+against the full cache, and the largest run of
+consecutive evicted tokens, the longest stretch of
+history no later query can see at all.
+`KVEvictionContract` bounds retained mass, worst request
+retained mass, sink retention, and recent retention from
+below and retained token fraction from above, names every
+bound that broke, and rejects an empty contract.
+`verify_eviction` recomputes the set a stated policy
+should have kept and fails by name on duplicates, out of
+range or unsorted positions, a set over budget, a dropped
+sink, a dropped recent token, or any other selection
+mismatch, and reads `unknown` on thin evidence or zero
+total mass rather than passing by vacuity.
+
+In the seeded eval below the failure shapes separate
+cleanly. Sliding window retained 0.0272 of the mass when
+mass sat on the sinks alone. Sink plus window retained
+0.8934 with sink and local mass and collapsed to 0.1123
+when heavy tokens were scattered through the middle.
+Heavy hitter won mass in the sink only family at 0.8219
+and failed the contract anyway, keeping 0.12 of the
+recent window, while the hybrid passed at 0.8164.
+Uniform mass passed no policy at all. The limits are
+plain: retained mass is a proxy, not task quality or
+perplexity, because mass records where past queries
+looked and a token no past query needed can be the one a
+future query needs. How mass was aggregated across
+layers, heads, and steps is the caller's choice. Position
+renumbering after eviction, streaming eviction without
+future mass, recompute or offload cost for an evicted
+token that is needed again, and per layer or per head
+budgets are not modelled. Read the numbers as a comparison
+between eviction rules under one stated mass shape and as
+a deployment gate, not as a serving measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -2868,6 +2939,53 @@ never offers, and that family needs a candidate source
 that offers the closer, not a better mask. Nothing ran on
 a GPU, and the module says so.
 
+## Evaluation: KV eviction contracts
+
+`eval/run_kv_eviction_eval.py` replays each seeded family
+under all five policies: 4 sequences of 1024 tokens per
+scenario, budget 128 tokens, 4 sink tokens, 64 recent
+tokens, 131072 KV bytes per token from a stated shape of
+2 by 32 layers by 8 KV heads by 128 head dimension by 2
+bytes. Mass shapes are scenario inputs with seeded jitter,
+not measurements from a model. The contract bounds
+retained mass at least 0.80, worst request at least 0.75,
+sink and recent retention at 1.0, and retained token
+fraction at most 0.20.
+
+Results for seed 42, 10 scenarios per family, retained
+mass by policy:
+
+| Family | Full | Sliding | Sink window | Heavy | Hybrid | Pass sink window | Pass heavy | Pass hybrid | Chosen none |
+|---|---|---|---|---|---|---|---|---|---|
+| sink_and_local | 1.0000 | 0.4518 | 0.8934 | 0.8968 | 0.8968 | 1.00 | 1.00 | 1.00 | 0.00 |
+| local_only | 1.0000 | 0.8322 | 0.8245 | 0.8322 | 0.8260 | 1.00 | 0.00 | 1.00 | 0.00 |
+| scattered_heavy | 1.0000 | 0.1063 | 0.1123 | 0.9084 | 0.9084 | 0.00 | 1.00 | 1.00 | 0.00 |
+| sink_only | 1.0000 | 0.0272 | 0.8105 | 0.8219 | 0.8164 | 1.00 | 0.00 | 1.00 | 0.00 |
+| uniform | 1.0000 | 0.1250 | 0.1251 | 0.1796 | 0.1525 | 0.00 | 0.00 | 0.00 | 1.00 |
+
+Read the sink only row first. Sliding window kept the
+recent 128 tokens, which is the whole budget spent
+correctly by position, and retained 0.0272 of the mass,
+because the mass was on the four tokens it dropped.
+Sink plus window retained 0.8105 in that family and
+0.8934 with sink and local mass, then collapsed to
+0.1123 when 40 heavy tokens were scattered through the
+middle, where its largest evicted run was 896 tokens and
+heavy hitter and the hybrid both retained 0.9084. Heavy
+hitter is the mass winner in three families and still
+fails two of them: 0.8322 with no sinks kept in local
+only, 0.8219 keeping 0.12 of the recent window in sink
+only. That is the argument for bounding sink and recent
+retention separately from mass. The hybrid passed every
+family except uniform, never by winning mass outright,
+but by protecting the positions mass alone does not
+protect. Uniform mass passed no policy in any scenario,
+best 0.1796, because a budget of 128 cannot hold mass
+spread over 1024 tokens, and no eviction rule fixes a
+shape that needs the whole cache. Chosen plans saved
+448 MiB per 4 sequence batch at the stated bytes per
+token. Nothing ran on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -2913,6 +3031,12 @@ agent_loop_runtime/
                   grammar constrained decoding contracts,
                   token masking, budget aware viability
                   pruning, dead end accounting
+  kv_quant.py     KV cache quantization scale and rounding
+                  contracts, outlier channel and token
+                  accounting, clipping accounting
+  kv_eviction.py  attention sink and sliding window KV
+                  eviction contracts, heavy hitter and
+                  hybrid policies, retained mass accounting
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -2941,6 +3065,10 @@ agent_loop_runtime/
                   seeded prefix routing eval
   grammar_decoding_eval.py
                   seeded grammar decoding eval
+  kv_quant_eval.py
+                  seeded KV quantization eval
+  kv_eviction_eval.py
+                  seeded KV eviction eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -2975,11 +3103,23 @@ eval/run_prefix_routing_eval.py
 examples/run_prefix_routing_example.py
 eval/run_grammar_decoding_eval.py
 examples/run_grammar_decoding_example.py
+eval/run_kv_quant_eval.py
+examples/run_kv_quant_example.py
+eval/run_kv_eviction_eval.py
+examples/run_kv_eviction_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- KV eviction planning is accounting under a stated mass
+  shape, not a serving measurement. Retained mass is a
+  proxy for quality, not perplexity or task score, mass
+  aggregation across layers, heads, and steps is the
+  caller's choice, position renumbering after eviction
+  is not modelled, eviction is one shot over a finished
+  sequence rather than streaming, and recompute, offload,
+  and per layer or per head budgets are not priced.
 - Grammar decoding planning is accounting under a stated
   automaton model, not a serving measurement. Whole caller
   tokens with nesting unrolled into states, fixed per step
@@ -3122,7 +3262,7 @@ If this software helps your work, please cite it:
 @software{agentloopruntime2026,
   author = {Kumbar, Prateek Kumar},
   title = {agent-loop-runtime: a plan, act, observe, reflect loop runtime with budgets, guardrails, trace replay, and checkpoint resume},
-  version = {0.20.0},
+  version = {0.21.0},
   year = {2026},
   url = {https://github.com/prateekkumbar4546/agent-loop-runtime}
 }

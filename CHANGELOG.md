@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.21.0 - 2026-12-30
+
+Attention sink and sliding window KV eviction contracts.
+A long generation must eventually evict keys and values,
+and each simple rule fails a different shape of attention:
+keep only recent tokens and the first tokens, where many
+models park a large share of attention mass, fall out and
+the softmax renormalises over what is left; keep the sinks
+plus a window and a middle token later queries keep
+returning to is gone; keep only heavy hitters and no
+position is protected at all.
+
+- New `KVEvictionRequest`, `KVEvictionPlanner`, and
+  `KVEvictionContract` in `kv_eviction.py`, pure Python
+  accounting with no model, GPU, or network. Callers
+  supply cumulative attention mass per token and the KV
+  bytes one token costs. Five policies replay the same
+  requests under one token budget: full cache, sliding
+  window, sink plus window, heavy hitter by cumulative
+  mass with ties toward the more recent token, and sink
+  plus recent window with heavy tokens filling the budget
+  that protection leaves. Plans report retained mass
+  overall and for the worst request, sink retention and
+  recent retention as separate fractions, retained and
+  evicted tokens, retained and saved bytes against the
+  full cache, and the largest run of consecutive evicted
+  tokens. Contracts bound retained mass, worst request
+  retained mass, sink retention, and recent retention
+  from below and retained token fraction from above,
+  reject an empty contract, name every broken bound, and
+  policy choice returns no policy when none pass.
+  `verify_eviction` recomputes the set a stated policy
+  should have kept and fails by name on duplicates, out
+  of range or unsorted positions, a set over budget, a
+  dropped sink, a dropped recent token, or any other
+  selection mismatch, and reads unknown on thin evidence
+  or zero total mass. Retained mass is a proxy, not task
+  quality: mass records where past queries looked, and a
+  token no past query needed can be the one a future
+  query needs. Position renumbering after eviction,
+  streaming eviction without future mass, recompute or
+  offload cost, and per layer or per head budgets are
+  not modelled, and the module says so.
+- New example, `examples/run_kv_eviction_example.py`, and
+  seeded eval, `eval/run_kv_eviction_eval.py` (seed 42,
+  10 scenarios per family, 4 sequences of 1024 tokens per
+  scenario, budget 128 tokens, 4 sink tokens, 64 recent
+  tokens, contract retained mass at least 0.80, worst
+  request at least 0.75, sink and recent retention at
+  1.0, retained token fraction at most 0.20): sliding
+  window retained 0.0272 of the mass in the sink only
+  family and 0.4518 with sink and local mass, sink plus
+  window retained 0.8934 there and collapsed to 0.1123
+  when 40 heavy tokens were scattered through the
+  middle, where heavy hitter and the hybrid both
+  retained 0.9084. Heavy hitter won mass in the sink
+  only family at 0.8219 and failed the contract anyway,
+  keeping 0.12 of the recent window, while the hybrid
+  passed at 0.8164; in the local only family heavy
+  hitter retained 0.8322 with no sinks and the hybrid
+  passed at 0.8260. Uniform mass passed no policy in
+  any scenario, best retained mass 0.1796, because a
+  128 token budget cannot hold mass that is everywhere.
+  Chosen plans saved 448 MiB per 4 sequence batch at the
+  stated 131072 bytes per token. 43 new tests, 674 total.
+
 ## 0.20.0 - 2026-12-30
 
 KV cache quantization scale and rounding contracts. The
