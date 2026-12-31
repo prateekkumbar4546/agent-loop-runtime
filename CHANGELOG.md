@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.20.0 - 2026-12-30
+
+KV cache quantization scale and rounding contracts. The
+bit width gets the attention, but scale placement decides
+the error: key outliers live in fixed channels, so per
+token key scales round every quiet channel on a grid sized
+for the outlier channel, and value outliers live in fixed
+tokens, so per channel value scales round every quiet
+token on a grid sized for the outlier token. A uniform
+scheme picks one of those failures.
+
+- New `KVQuantRequest`, `KVQuantPlanner`, and
+  `KVQuantContract` in `kv_quant.py`, pure Python
+  accounting with no model, GPU, or network. Callers
+  supply key and value matrices for a block of tokens and
+  a bit width. Quantization is symmetric with codes from
+  `-qmax` to `qmax`, zero mapping to code zero exactly,
+  scale equal to clip bound over `qmax` per scale group,
+  and round half away from zero, all in exact rational
+  arithmetic with floats converting through their decimal
+  spelling. Five policies replay the same blocks: per
+  tensor, per token, per channel, asymmetric per channel
+  keys with per token values, and per group channel
+  scales. Plans report mean and maximum absolute error
+  overall and split by keys and values, root mean square
+  error, clipped element count, fraction, and largest
+  clipped error, bound violations against the exact
+  scale over two guarantee for unclipped elements, zero
+  elements preserved, and stored bytes split into codes
+  and scales against a two byte per element baseline.
+  Contracts bound mean error, maximum error, clipped
+  fraction, and bound violations from above and
+  compression ratio from below, reject an empty contract,
+  name every broken bound, and policy choice returns no
+  policy when none pass. `quantize_matrix` and
+  `verify_quantized` check one matrix at a time:
+  verification recomputes scales and codes and fails by
+  name on tampered codes, scales from another block, out
+  of range codes, or undeclared clipping, and reads
+  unknown on empty or thin evidence. Asymmetric zero
+  points, codebooks, rotations, attention output error,
+  half precision scale storage, and streaming scale
+  updates are not modelled, and the module says so.
+- New example, `examples/run_kv_quant_example.py`, and
+  seeded eval, `eval/run_kv_quant_eval.py` (seed 42, 10
+  scenarios per family, 4 blocks of 64 tokens by 32
+  channels per scenario, 4 bits, group size 8, contract
+  mean error at most 0.15, clipped fraction and bound
+  violations at 0, compression at least 3.0): with both
+  outlier shapes present the asymmetric scheme was the
+  only passing policy in all 10 scenarios at 0.1368 mean
+  error, against 0.2876 per token and 0.3697 per channel,
+  while per group scales won mean error at 0.1150 and
+  failed compression at 2.667 in every family. Clean
+  blocks chose per token in all 10 scenarios, key channel
+  outliers chose the asymmetric scheme in all 10, value
+  token outliers chose per token in all 10, and scattered
+  extremes passed no policy in any scenario, best mean
+  error 0.2840, because scale placement cannot isolate
+  outliers that are everywhere. Clipping on constructed
+  blocks cut per tensor mean error from 0.9995 to 0.0899
+  at a clip ratio of 0.05 with 8 clipped elements and a
+  largest clipped error of 38.0. 36 new tests, 631 total.
+
 ## 0.19.0 - 2026-12-30
 
 Grammar constrained decoding contracts with budget aware

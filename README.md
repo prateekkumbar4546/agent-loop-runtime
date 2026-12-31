@@ -14,7 +14,8 @@ prefill and decode disaggregation KV transfer contracts, and
 paged attention block table copy-on-write fork contracts, and
 prefix-aware request routing contracts for multi-replica
 inference serving, grammar constrained decoding contracts
-with budget aware viability pruning, guardrails including per-tool circuit breakers and
+with budget aware viability pruning, KV cache quantization
+scale and rounding contracts, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -1807,6 +1808,132 @@ not kernel time, and batching, mask caching, jump forward
 decoding, and retry or repair after failure are not
 modelled. Read the numbers as a comparison between
 decoding policies under one stated model and as a
+deployment gate, not as a serving measurement.
+
+## KV cache quantization scale and rounding contracts
+
+Quantizing a KV cache trades bytes for numeric error, and
+the trade is decided less by the bit width than by where
+the scales sit. Key outliers tend to live in fixed
+channels: the same few channels run large for every token,
+so one scale per token is set by the outlier channel and
+every quiet channel in that token rounds on a grid sized
+for the outlier. Value outliers tend to live in fixed
+tokens: a few tokens run large across all channels, so one
+scale per channel is set by the outlier token and every
+quiet token rounds on a grid sized for it. A uniform
+scheme picks one of those failures. `KVQuantPlanner`
+prices the placement before deployment. It is accounting,
+not serving: no model, no GPU, and no network. The caller
+supplies key and value matrices for a block of tokens,
+tokens by channels with the same shape for both, as in one
+attention head, plus a bit width. Quantization is
+symmetric, codes run from `-qmax` to `qmax` with
+`qmax = 2 ** (bits - 1) - 1`, zero maps to code zero
+exactly, each scale group gets `scale = clip_bound /
+qmax`, and rounding is round half away from zero. All
+arithmetic is exact rational arithmetic, floats converting
+through their decimal spelling, so the error figures are
+exact before they are rounded for display.
+
+```python
+import random
+from agent_loop_runtime import (KV_QUANT_POLICIES,
+    KVQuantContract, KVQuantPlanner, KVQuantRequest)
+rng = random.Random("kv-quant-example")
+def matrix():
+    return [[round(rng.gauss(0.0, 1.0), 4)
+             for _ in range(32)] for _ in range(64)]
+requests = []
+for index in range(4):
+    keys, values = matrix(), matrix()
+    for row in keys:
+        row[3] = round(row[3] * 20.0, 4)
+    for token in (5, 41):
+        values[token] = [round(v * 20.0, 4)
+                         for v in values[token]]
+    requests.append(KVQuantRequest(f"block-{index}",
+        tuple(map(tuple, keys)), tuple(map(tuple, values))))
+planner = KVQuantPlanner(bits=4, group_size=8)
+contract = KVQuantContract(max_mean_abs_error=0.15,
+    max_clipped_fraction=0.0, max_bound_violations=0,
+    min_compression_ratio=3.0)
+for policy in KV_QUANT_POLICIES:
+    plan = planner.plan(requests, policy=policy)
+    print(policy, round(plan.mean_abs_error, 4),
+          round(plan.key_mean_abs_error, 4),
+          round(plan.value_mean_abs_error, 4),
+          round(plan.compression_ratio, 3),
+          contract.check(plan).passed)
+# per_tensor 0.8291 0.8344 0.8238 3.992 False
+# per_token 0.3053 0.4802 0.1305 3.556 False
+# per_channel 0.3716 0.1535 0.5896 3.765 False
+# k_channel_v_token 0.1420 0.1535 0.1305 3.657 True
+# per_group 0.1184 0.1457 0.0912 2.667 False
+print(planner.choose_policy(requests,
+      contract=contract).policy)
+# k_channel_v_token
+```
+
+Five policies replay the same blocks: `per_tensor` (one
+scale for all keys, one for all values), `per_token`,
+`per_channel`, `k_channel_v_token` (per channel scales
+for keys, per token scales for values, the asymmetric
+scheme several published KV quantizers use), and
+`per_group` (one scale per group of channels inside each
+token). In the example both outlier shapes are present at
+once, and each uniform scheme inherits one failure:
+per token key error is 0.4802 against 0.1535 for per
+channel keys, per channel value error is 0.5896 against
+0.1305 for per token values, and only the asymmetric
+scheme passes. Per group scales win mean error outright
+at 0.1184 and fail the contract anyway, because the
+scales themselves cost storage: compression is 2.667
+against 3.657 once scale bytes are paid for, which is
+why error and compression have to be bounded together.
+
+Two guarantees are checked, not assumed. Every unclipped
+element satisfies `|error| <= scale / 2` exactly, and
+plans count bound violations, zero by construction unless
+the arithmetic is wrong. Clipping is accounted
+separately: with `clip_ratio` below 1 the grid covers
+only that fraction of each group peak, elements past the
+clip bound clamp to the end code, and plans report the
+clipped count, fraction, and largest clipped error, so a
+finer grid for the bulk bought by sacrificing outliers
+shows both sides. On constructed blocks with bulk inside
+[-2, 2) and one element at 40, per tensor mean error at
+4 bits falls from 0.9995 with no clipping to 0.0899 at a
+clip ratio of 0.05, while 8 elements clip with a largest
+clipped error of 38.0. Plans also report mean and maximum
+error split by keys and values, root mean square error,
+zero elements preserved, and stored bytes split into
+codes and scales against a two byte per element baseline.
+`KVQuantContract` bounds mean error, maximum error,
+clipped fraction, and bound violations from above and
+compression from below, names every broken bound, and
+rejects an empty contract. `quantize_matrix` and
+`verify_quantized` expose the same arithmetic for one
+matrix: verification recomputes the scales and codes a
+matrix should have produced and fails by name on a
+tampered code, a scale copied from another block, an out
+of range code, or undeclared clipping, and reads
+`unknown` on an empty matrix or thin evidence rather
+than passing by vacuity.
+
+The limits are plain. Symmetric quantization only:
+asymmetric zero points, nonuniform codebooks, rotation
+transforms, and residual schemes are not modelled. Error
+is numeric error in the stored keys and values, not
+attention output error or task quality, because how key
+error propagates through the softmax depends on queries
+this module never sees. Scales are exact fractions here
+and two bytes each in the storage accounting, where a
+real engine stores them in half precision. Per channel
+scales are computed over the whole block supplied, so the
+streaming delay or running scale update a real deployment
+needs is not priced. Read the numbers as a comparison
+between scale placements under one stated model and as a
 deployment gate, not as a serving measurement.
 
 ## Failure taxonomy

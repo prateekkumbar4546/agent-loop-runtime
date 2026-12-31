@@ -80,6 +80,21 @@ from .kv_capacity import (
     ModelShape,
     SequenceRequest,
 )
+from .kv_quant import (
+    KV_QUANT_POLICIES,
+    KV_QUANT_SCHEMES,
+    KVQuantContract,
+    KVQuantPlan,
+    KVQuantPlanner,
+    KVQuantPolicyChoice,
+    KVQuantReport,
+    KVQuantRequest,
+    PlannedQuantBlock,
+    QuantVerification,
+    QuantizedMatrix,
+    quantize_matrix,
+    verify_quantized,
+)
 from .kv_transfer import (
     KVTransferContract,
     KVTransferPlan,
@@ -164,7 +179,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 __all__ = [
     "Action",
@@ -299,6 +314,19 @@ __all__ = [
     "GrammarPolicyChoice",
     "GrammarReport",
     "PlannedDecoding",
+    "KV_QUANT_POLICIES",
+    "KV_QUANT_SCHEMES",
+    "KVQuantContract",
+    "KVQuantPlan",
+    "KVQuantPlanner",
+    "KVQuantPolicyChoice",
+    "KVQuantReport",
+    "KVQuantRequest",
+    "PlannedQuantBlock",
+    "QuantVerification",
+    "QuantizedMatrix",
+    "quantize_matrix",
+    "verify_quantized",
     "ROUTING_POLICIES",
     "PlannedRoute",
     "PrefixRoutingContract",
