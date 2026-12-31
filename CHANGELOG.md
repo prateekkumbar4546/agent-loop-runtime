@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.23.0 - 2026-12-31
+
+Mixture of experts routing and capacity contracts. A
+sparse experts layer sends each token to its top k
+experts, and the router decides whether the sparsity is
+real: most tokens preferring one expert makes that
+expert the step time, and the usual per expert capacity
+cap converts the straggler into dropped tokens that pass
+through the residual stream with no expert computation,
+silently unless somebody counts them.
+
+- New `MoERoutingPlanner`, `MoERoutingContract`,
+  `MoERoutingRequest`, `expert_capacity`, and
+  `verify_routing` in `moe_routing.py`, pure Python
+  accounting with no model, GPU, or network. Callers
+  supply one router score row per token and the
+  activation bytes one assigned slot costs; rows are
+  normalised before gate mass and auxiliary loss are
+  computed. Five policies replay the same batches under
+  one top k and capacity factor: unbounded top k,
+  dropping by arrival order, dropping by descending gate
+  weight, rerouting overflow down the token ranking to
+  the next expert with room, and expert choice, where
+  each expert takes the capacity of tokens scoring it
+  highest. Plans report dropped slots, unserved and
+  partial tokens separately, gate mass retained against
+  the top k mass, rerouted slots, hottest expert load
+  imbalance against the balanced desired load, padded
+  slots, assigned slots as a fraction of desired, idle
+  experts, transfer and padded bytes, and the Switch
+  style auxiliary load balancing loss. The assigned
+  fraction prices expert choice honestly: it fills the
+  whole capacity buffer, a quarter more expert compute
+  than top k at a capacity factor of 1.25, while
+  reporting no padding. Contracts bound gate mass from
+  below and dropped slots, unserved tokens, imbalance,
+  padded slots, assigned slot fraction, and auxiliary
+  loss from above, reject an empty contract, name every
+  broken bound, and policy choice returns no policy when
+  none pass. `verify_routing` recomputes the assignment
+  the stated policy should have produced and fails by
+  name on duplicates, out of range pairs, an expert over
+  capacity, a token over top k under a top k policy, or
+  any other mismatch, reading unknown on thin evidence.
+  Limits stated in the module: gate mass is a proxy, not
+  task quality, scores are fixed with no router training
+  or cross layer feedback, one capacity serves every
+  expert with no expert parallelism, shared experts, or
+  device limited routing, and padding assumes dense
+  expert buffers.
+- New example, `examples/run_moe_routing_example.py`, and
+  seeded eval, `eval/run_moe_routing_eval.py` (seed 42,
+  10 scenarios per family, 2 batches of 512 tokens, 8
+  experts, top 2, capacity factor 1.25): with one hot
+  expert, unbounded routing ran at imbalance 4.00 with
+  auxiliary loss 3.1199, dropping lost 0.3438 of slots
+  with gate mass 0.3701 by arrival order and 0.4090 by
+  priority, and rerouting dropped nothing at gate mass
+  0.4117, with no policy passing. Zipf popularity passed
+  no policy either, priority admission cutting unserved
+  tokens from 0.3614 to 0.1863 at the same dropped count.
+  Uniform scores left 0.6875 of tokens unserved under
+  dropping and under expert choice, while rerouting
+  served everyone at full gate mass. Expert choice
+  retained the most gate mass in the balanced family,
+  1.1961, and failed the contract on assigned slots at
+  1.2500 of desired. 40 new tests, 749 total.
+
 ## 0.22.0 - 2026-12-31
 
 Tool call idempotency and replay guard contracts. A loop

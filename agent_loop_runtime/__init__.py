@@ -128,6 +128,19 @@ from .kv_transfer import (
     TransferReport,
     TransferRequest,
 )
+from .moe_routing import (
+    MOE_ROUTING_POLICIES,
+    MoERoutingContract,
+    MoERoutingPlan,
+    MoERoutingPlanner,
+    MoERoutingPolicyChoice,
+    MoERoutingReport,
+    MoERoutingRequest,
+    PlannedMoERouting,
+    RoutingVerification,
+    expert_capacity,
+    verify_routing,
+)
 from .mock_model import DeterministicMockModel, ScriptedModel
 from .paged_blocks import (
     BlockAllocationError,
@@ -203,7 +216,7 @@ from .runtime import (
 from .tools import ToolRegistry, ToolSpec, validate_value
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.22.0"
+__version__ = "0.23.0"
 
 __all__ = [
     "Action",
@@ -380,4 +393,15 @@ __all__ = [
     "LedgerStats",
     "fingerprint_call",
     "verify_execution_log",
+    "MOE_ROUTING_POLICIES",
+    "MoERoutingContract",
+    "MoERoutingPlan",
+    "MoERoutingPlanner",
+    "MoERoutingPolicyChoice",
+    "MoERoutingReport",
+    "MoERoutingRequest",
+    "PlannedMoERouting",
+    "RoutingVerification",
+    "expert_capacity",
+    "verify_routing",
 ]

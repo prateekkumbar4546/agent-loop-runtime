@@ -17,7 +17,8 @@ inference serving, grammar constrained decoding contracts
 with budget aware viability pruning, KV cache quantization
 scale and rounding contracts, attention sink and sliding
 window KV eviction contracts, tool call idempotency and
-replay guard contracts, guardrails including per-tool circuit breakers and
+replay guard contracts, mixture of experts routing and
+capacity contracts, guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -80,6 +81,8 @@ python3 eval/run_kv_eviction_eval.py
 python3 examples/run_kv_eviction_example.py
 python3 eval/run_idempotency_eval.py
 python3 examples/run_idempotency_example.py
+python3 eval/run_moe_routing_eval.py
+python3 examples/run_moe_routing_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2067,6 +2070,92 @@ downstream system to accept the same idempotency key. One
 ledger instance is one process; shared workers need shared
 storage with atomic claim semantics.
 
+## Mixture of experts routing and capacity contracts
+
+A sparse mixture of experts layer promises the capacity
+of many feed forward networks at the compute cost of a
+few: each token goes to its top `k` experts and the rest
+sit idle for that token. The promise breaks at the
+router. If most tokens prefer the same expert, that
+expert sets the step time while the others wait, and the
+usual fix, a per expert capacity cap, converts the
+straggler into dropped tokens that pass through the
+residual stream with no expert computation at all,
+silently, unless somebody counts them. `MoERoutingPlanner`
+prices the choice before deployment. It is accounting,
+not serving: no model, no GPU, and no network. The
+caller supplies one router score row per token, one score
+per expert, plus the activation bytes one assigned slot
+costs. Scores are a caller measurement or a scenario
+input, never something the module invents, and rows are
+normalised before gate mass and the auxiliary loss are
+computed.
+
+Five policies replay the same batches under one top `k`
+and one capacity factor, with capacity per expert
+`ceil(capacity_factor * tokens * top_k / experts)`:
+`topk_unbounded` (no cap, nothing dropped, the hottest
+expert sets the step time), `topk_drop_order` (cap,
+tokens in arrival order, overflow dropped),
+`topk_drop_priority` (cap, slots admitted by descending
+gate weight, so a late confident token beats an early
+unsure one), `topk_reroute` (cap, overflow walks down
+the token ranking to the next expert with room, counted
+as rerouted rather than dropped), and `expert_choice`
+(each expert takes the capacity of tokens scoring it
+highest, balanced by construction, with no per token
+guarantee). Plans report dropped slots, unserved and
+partial tokens separately, gate mass retained against
+the top `k` mass, rerouted slots, hottest expert load
+imbalance against the balanced desired load, padded
+slots in the expert buffers, assigned slots as a
+fraction of desired, idle experts, transfer and padded
+bytes, and the Switch style auxiliary load balancing
+loss `experts * sum(f_i * P_i)`. The assigned fraction
+matters because expert choice fills the whole capacity
+buffer: at a capacity factor of 1.25 it does a quarter
+more expert compute than top `k` routing while reporting
+no padding at all, and gate mass retained can pass 1.0
+for the same reason. `MoERoutingContract` bounds gate
+mass from below and dropped slots, unserved tokens,
+imbalance, padded slots, assigned slot fraction, and
+auxiliary loss from above, names every bound that broke,
+and rejects an empty contract. `verify_routing`
+recomputes the assignment the stated policy should have
+produced and fails by name on duplicates, out of range
+pairs, an expert over capacity, a token over `top_k`
+under a top `k` policy, or any other mismatch, reading
+`unknown` on thin evidence.
+
+In the seeded eval below the failure shapes separate
+cleanly. With one hot expert, unbounded routing kept
+every slot at imbalance 4.00 and auxiliary loss 3.1199;
+dropping kept imbalance at the 1.25 capacity ceiling and
+dropped 0.3438 of slots, priority admission recovering
+gate mass from 0.3701 to 0.4090 over arrival order;
+rerouting dropped nothing and still retained only 0.4117
+of gate mass, because the tokens were served by experts
+the router ranked low. No policy passed the hot expert
+or Zipf families, which is the honest answer for a
+router shape that needs retraining or a higher capacity
+factor, not a different drop rule. Uniform scores, where
+every tie breaks toward the lowest expert indices, left
+0.6875 of tokens unserved under both dropping and expert
+choice, while rerouting served everyone at full gate
+mass. Expert choice looked best on paper in the balanced
+family, gate mass 1.1961 and no padding, and failed the
+contract on assigned slots at 1.2500 of desired. The
+limits are plain: gate mass retained is a proxy, not
+task quality, scores are fixed as supplied with no
+router training or cross layer feedback, one capacity
+serves every expert with no expert parallelism, shared
+experts, or device limited routing, bytes are a caller
+stated per slot figure, and padding assumes dense expert
+buffers rather than ragged kernels. Read the numbers as
+a comparison between routing rules under one stated
+score shape and as a deployment gate, not as a serving
+measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3086,6 +3175,57 @@ window executing again is the stated limit of the design,
 not a guard failure, and sizing the window to the longest
 retry horizon is the caller's job.
 
+## Evaluation: mixture of experts routing contracts
+
+`eval/run_moe_routing_eval.py` replays each seeded family
+under all five policies: 2 batches of 512 tokens per
+scenario, 8 experts, top 2 routing, capacity factor 1.25
+for a capacity of 160 slots per expert, 16384 activation
+bytes per assigned slot from a stated shape of 4096
+hidden size by 2 bytes by 2 for dispatch plus combine.
+Score shapes are scenario inputs with seeded jitter, not
+measurements from a model. The contract bounds gate mass
+retained at least 0.80, dropped slots at most 0.05,
+unserved tokens at most 0.02, load imbalance at most
+1.40, padded slots at most 0.30, assigned slots at most
+1.05 of desired, and auxiliary loss at most 1.50.
+
+Results for seed 42, 10 scenarios per family, gate mass
+retained by policy:
+
+| Family | Unbounded | Drop order | Drop priority | Reroute | Expert choice | Dropped, drop order | Unserved, expert choice | Imbalance, unbounded | Chosen none |
+|---|---|---|---|---|---|---|---|---|---|
+| balanced | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.1961 | 0.0000 | 0.0001 | 1.14 | 0.00 |
+| hot_expert | 1.0000 | 0.3701 | 0.4090 | 0.4117 | 0.4984 | 0.3438 | 0.0091 | 4.00 | 1.00 |
+| topic_clusters | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0642 | 0.0000 | 0.0000 | 1.13 | 0.00 |
+| zipf_popularity | 1.0000 | 0.4198 | 0.5255 | 0.5433 | 0.7555 | 0.5195 | 0.0025 | 3.93 | 1.00 |
+| uniform_ties | 1.0000 | 0.3125 | 0.3125 | 1.0000 | 1.2500 | 0.6875 | 0.6875 | 4.00 | 0.00 |
+
+Read the uniform ties row first. Every score is equal,
+so ties break toward experts 0 and 1 for every token:
+unbounded routing ran at imbalance 4.00, dropping left
+0.6875 of tokens with no expert at all, and expert
+choice, perfectly balanced with no padding, also left
+0.6875 unserved because every expert picked the same
+first 160 tokens. Only rerouting served everyone, at
+full gate mass, since a third ranked expert with an
+equal score is no loss at all. In the Zipf family,
+priority admission cut unserved tokens from 0.3614 under
+arrival order to 0.1863 at the same dropped slot count,
+which is the case for admitting by gate weight when
+dropping is unavoidable. Expert choice retained the
+most gate mass in four families and passed none of them:
+assigned slots were 1.2500 of desired everywhere, the
+whole capacity buffer spent as extra expert compute, and
+the contract prices that instead of letting zero padding
+hide it. The hot expert and Zipf families passed no
+policy in any scenario, because a capacity factor of
+1.25 cannot absorb a router that sends most tokens to
+one expert; the fix there is router training, a higher
+capacity factor paid for in compute, or more experts,
+and the contract says so by choosing none. Nothing ran
+on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -3140,6 +3280,9 @@ agent_loop_runtime/
   idempotency.py  tool call idempotency and replay guard
                   contracts, exact call fingerprints, lease
                   takeover, execution log verification
+  moe_routing.py  mixture of experts routing and capacity
+                  contracts, token dropping and rerouting,
+                  expert choice, auxiliary loss accounting
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3174,6 +3317,8 @@ agent_loop_runtime/
                   seeded KV eviction eval
   idempotency_eval.py
                   seeded idempotency policy eval
+  moe_routing_eval.py
+                  seeded mixture of experts routing eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3214,11 +3359,24 @@ eval/run_kv_eviction_eval.py
 examples/run_kv_eviction_example.py
 eval/run_idempotency_eval.py
 examples/run_idempotency_example.py
+eval/run_moe_routing_eval.py
+examples/run_moe_routing_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Mixture of experts routing planning is accounting
+  under a stated score shape, not a serving measurement.
+  Gate mass retained is a proxy for quality, not task
+  score, scores are fixed with no router training, noise,
+  or cross layer feedback, one capacity serves every
+  expert with no expert parallelism, shared experts, fine
+  grained segmentation, or device limited routing, bytes
+  are a caller stated per slot figure covering dispatch
+  or dispatch plus combine as the caller counts it, and
+  padding assumes dense expert buffers rather than
+  ragged kernels.
 - Idempotency holds only inside the retention window: a
   retry after TTL expiry or eviction executes again, a
   lease takeover after a crash between effect and
