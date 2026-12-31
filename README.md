@@ -3114,6 +3114,24 @@ tests/            unittest suite, no third-party packages
   carry a fresh id or a stepping counter are exempt by design,
   because they look exactly like batch and pagination work.
 
+## Citation
+
+If this software helps your work, please cite it:
+
+```bibtex
+@software{agentloopruntime2026,
+  author = {Kumbar, Prateek Kumar},
+  title = {agent-loop-runtime: a plan, act, observe, reflect loop runtime with budgets, guardrails, trace replay, and checkpoint resume},
+  version = {0.20.0},
+  year = {2026},
+  url = {https://github.com/prateekkumbar4546/agent-loop-runtime}
+}
+```
+
+Author record: [ORCID 0009-0004-3194-6672](https://orcid.org/0009-0004-3194-6672).
+Citation metadata is also in `CITATION.cff`, which GitHub renders as a
+cite-this-repository panel.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
