@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.25.0 - 2026-12-31
+
+KV cache tiered offloading contracts. A serving stack
+with more prefix than GPU memory moves KV blocks down a
+tier ladder, GPU hot, CPU warm, disk cold, and the move
+creates ways to be wrong that shapes cannot catch: a
+block served in flight or off CPU reads whatever bytes
+sit in the GPU slot, a restore with a stale version or
+checksum serves a prefix nobody wrote, two tiers claiming
+one block is a leak or a double free waiting to happen,
+evicting from GPU while cold blocks sit on disk throws
+away the hottest copy first, and a step that starts more
+transfers than the link budget allows stalls decode
+behind bulk copies.
+
+- New `TieredOffloadConfig`, `OffloadEvent`,
+  `OffloadFinding`, `OffloadAudit`, and
+  `audit_offload_trace` in `kv_offload.py`, pure Python
+  trace audit with no model, GPU, CPU copies, or disk.
+  Callers declare tier capacities in blocks, block size
+  in bytes, a transfer byte budget per step, and an
+  eviction order, coldest first by default, then supply
+  recorded events: admit, offload start and complete,
+  restore start and complete, serve, evict, and tier
+  residency claims. Each block moves through a residency
+  state machine, resident, offloading, offloaded,
+  restoring, evicted. Capacity is never exceeded in any
+  tier, with a transfer reserving its destination slot
+  at start and freeing the source at completion, so a
+  block in flight counts against both tiers. Promotion
+  and demotion move one tier at a time with no skips. A
+  block is served only while resident on GPU, never
+  offloaded, mid transfer, evicted, or unknown. A
+  restore completes only when the presented version and
+  checksum match the values recorded at admit; a
+  mismatch leaves the block offloaded and unservable
+  until a later restore verifies. Transfer starts
+  charge the per step byte budget, eviction follows the
+  declared tier order, a second tier claiming one block
+  is a duplicate residency finding, and restore of an
+  evicted block is refused, with fresh admit as the only
+  way back. Findings are structured with kind, block,
+  step, and detail, and thin evidence reads unknown
+  rather than passing by vacuity. Limits stated in the
+  module: this grades a recorded trace, not a real
+  serving engine, so an omitted event cannot be caught;
+  checksum equality is declared, not computed over real
+  tensors; one block size and one version per admission,
+  with no partial blocks, in place appends, copy on
+  write sharing, or cold tier compression; and the byte
+  budget is per step accounting, not a link model.
+- New example, `examples/run_kv_offload_example.py`, and
+  seeded eval, `eval/run_kv_offload_eval.py` (seed 42,
+  10 scenarios per family): steady tiering, promotion
+  churn, eviction pressure, and wide disk clean traces
+  all passed at 1.0000, with mean serves 6.0000, 4.0000,
+  3.0000, and 4.0000, mean completed transfers 10.0000,
+  7.0000, 8.0000, and 6.0000, eviction pressure at
+  4.0000 mean evictions emptying disk, then CPU, then
+  GPU, and peak GPU occupancy 1.0000 of capacity in
+  every family. Seeded fault injection failed every
+  injected fault in every scenario and named the
+  expected kind each time, 14 fault kinds covering serve
+  offloaded and mid transfer, restore checksum and
+  version mismatch, capacity, duplicate residency,
+  eviction order, restore of an evicted block, transfer
+  budget, tier skips, illegal transition, serve unknown,
+  and evict mid transfer, with clean traces passing.
+  54 new tests, 843 total.
+
 ## 0.24.0 - 2026-12-31
 
 Tensor parallel KV shard consistency contracts. Tensor

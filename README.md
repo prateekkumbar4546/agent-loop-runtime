@@ -19,7 +19,8 @@ scale and rounding contracts, attention sink and sliding
 window KV eviction contracts, tool call idempotency and
 replay guard contracts, mixture of experts routing and
 capacity contracts, tensor parallel KV shard consistency
-contracts, guardrails including per-tool circuit breakers and
+contracts, KV cache tiered offloading contracts,
+guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
 
@@ -86,6 +87,8 @@ python3 eval/run_moe_routing_eval.py
 python3 examples/run_moe_routing_example.py
 python3 eval/run_tp_shard_eval.py
 python3 examples/run_tp_shard_example.py
+python3 eval/run_kv_offload_eval.py
+python3 examples/run_kv_offload_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2242,6 +2245,66 @@ and data parallel interaction. Read the numbers as a
 deployment gate and an audit check, not a serving
 measurement.
 
+## KV cache tiered offloading contracts
+
+A serving stack with more prefix than GPU memory moves KV blocks down a
+tier ladder: GPU memory is the hot tier, CPU memory is the warm tier,
+and disk is the cold tier. The move buys capacity and creates ways to be
+wrong that shapes cannot catch. A block served while it is still in
+flight, or after it landed on CPU, reads whatever bytes happen to be in
+the GPU slot. A block restored from disk with a stale version or a
+checksum that does not match the recorded one serves attention from a
+prefix nobody wrote. Two tiers both claiming one block means one claim
+is a leak or a double free waiting to happen. Evicting from GPU while
+cold blocks sit on disk throws away the hottest copy first, and a step
+that starts more transfers than the link budget allows stalls decode
+behind bulk copies.
+
+`audit_offload_trace` grades a recorded trace against a declared
+`TieredOffloadConfig`: tier capacities in blocks, block size in bytes, a
+transfer byte budget per step, and an eviction order, coldest first by
+default. It is an audit, not a serving engine: no model, no GPU, no CPU
+copies, and no disk. Each block moves through a residency state machine,
+`resident` on GPU, `offloading` while a demotion is in flight,
+`offloaded` on CPU or disk, `restoring` while a promotion is in flight,
+and `evicted` once dropped. Capacity is never exceeded in any tier, and
+a transfer reserves its destination slot when it starts and frees the
+source slot when it completes, so a block in flight counts against both
+tiers. Promotion and demotion move one tier at a time, with no GPU
+straight to disk skip. A block is served only while resident on GPU,
+never offloaded, mid transfer, evicted, or unknown. A restore completes
+only when the version and checksum presented match the values recorded
+at admit; a mismatch leaves the block offloaded in its source tier,
+unservable until a later restore verifies. Transfer starts charge
+against the per step byte budget, eviction follows the declared tier
+order, a second tier claiming one block is a duplicate residency
+finding, and restore of an evicted block is refused, since the only way
+back is a fresh admit with a new version and checksum, the way recompute
+would. Findings are structured with a kind, block, step, and detail, and
+fewer serves than a caller stated minimum reads `unknown` rather than
+passing by vacuity.
+
+In the seeded eval below, all four tier shapes passed every clean trace,
+steady tiering at 6.0000 mean serves and 10.0000 mean completed
+transfers, eviction pressure emptying disk, then CPU, then GPU at 4.0000
+mean evictions, with peak GPU occupancy at 1.0000 of capacity in every
+family. Seeded fault injection failed every injected fault in every
+scenario and named the expected kind each time: serve offloaded, serve
+mid transfer, restore checksum and version mismatch, capacity exceeded,
+duplicate residency, eviction order, restore of an evicted block,
+transfer budget exceeded, demotion and promotion skips, illegal
+transition, serve unknown, and evict mid transfer, with clean traces
+passing. The limits are plain: this grades a recorded trace, not a real
+serving engine, so an omitted event cannot be caught and a clean verdict
+means the record obeys the contract, not that the server did; checksum
+equality is declared, not computed over real tensors, so corruption its
+checksum does not reflect passes; one block size and one version per
+admission, with no partial blocks, in place appends, copy on write
+sharing, or cold tier compression; and the byte budget is per step
+accounting, not a link model, with no latency, queueing, or choice of
+which block moves. Read the numbers as an audit check on the record, not
+a serving measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3359,6 +3422,38 @@ the verifier named a violation, not that a real stale
 replica would announce itself in a report. Nothing ran on
 a GPU, and the module says so.
 
+## Evaluation: KV cache tiered offloading contracts
+
+`eval/run_kv_offload_eval.py` replays each seeded family of synthetic
+traces built to obey the contract: steady tiering (8 GPU, 16 CPU, 32
+disk blocks), promotion churn through a 4 block GPU tier, eviction
+pressure with 4 blocks per tier emptying in declared order, and a wide
+64 block disk tier behind a 4 block CPU tier, 10 scenarios per family at
+seed 42 with seeded block order. Shapes and traces are scenario inputs,
+not measurements from a server. The transfer budget is two blocks per
+step. A second seeded pass injects one named fault at a time into a
+clean trace.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | GPU blocks | CPU blocks | Disk blocks | Clean pass | Mean serves | Mean transfers | Mean evictions | Peak GPU occupancy |
+|---|---|---|---|---|---|---|---|---|
+| steady_tiering | 8 | 16 | 32 | 1.0000 | 6.0000 | 10.0000 | 0.0000 | 1.0000 |
+| promotion_churn | 4 | 8 | 16 | 1.0000 | 4.0000 | 7.0000 | 0.0000 | 1.0000 |
+| eviction_pressure | 4 | 4 | 4 | 1.0000 | 3.0000 | 8.0000 | 4.0000 | 1.0000 |
+| wide_disk | 6 | 4 | 64 | 1.0000 | 4.0000 | 6.0000 | 0.0000 | 1.0000 |
+
+Seeded fault injection, fraction of traces the audit failed and fraction naming the expected kind: clean 0.0000 failed, and serve offloaded, serve mid transfer, restore checksum mismatch, restore version mismatch, capacity exceeded, duplicate residency, eviction order, restore of an evicted block, transfer budget exceeded, demotion skip, promotion skip, illegal transition, serve unknown, and evict mid transfer each 1.0000 failed and 1.0000 naming the expected kind.
+
+Read the clean rows as the false positive check: traces that respect
+capacities, one tier steps, the byte budget, and verified restores pass
+in full, including eviction pressure emptying the tiers in declared
+order. Fault injection is synthetic corruption of the record, not an
+observation from a running server, and detection means the audit named
+the finding in a trace that recorded the fault, not that a real stale
+restore would announce itself. Nothing ran on a GPU, and the module says
+so.
+
 ## Project layout
 
 ```
@@ -3419,6 +3514,9 @@ agent_loop_runtime/
   tp_shard.py     tensor parallel KV shard consistency
                   contracts, uneven, padded, and replicated
                   head shards, rank report verification
+  kv_offload.py   KV cache tiered offloading contracts,
+                  GPU, CPU, and disk residency state
+                  machine, verified restore, eviction order
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3457,6 +3555,8 @@ agent_loop_runtime/
                   seeded mixture of experts routing eval
   tp_shard_eval.py
                   seeded tensor parallel KV shard eval
+  kv_offload_eval.py
+                  seeded KV cache tiered offloading eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3501,11 +3601,23 @@ eval/run_moe_routing_eval.py
 examples/run_moe_routing_example.py
 eval/run_tp_shard_eval.py
 examples/run_tp_shard_example.py
+eval/run_kv_offload_eval.py
+examples/run_kv_offload_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- KV cache tiered offloading audit grades a recorded
+  trace under a declared tier config, not a real serving
+  engine. An omitted event cannot be caught, checksum
+  equality is declared rather than computed over real
+  tensors, one block size and one version per admission
+  are assumed with no partial blocks, in place appends,
+  copy on write sharing, or cold tier compression, and
+  the per step byte budget is accounting rather than a
+  link model, with no latency, queueing, or policy for
+  choosing which block moves.
 - Tensor parallel KV shard planning is accounting under a
   stated shape, not a serving measurement. Head count is
   the load proxy with no query head grouping, sequence

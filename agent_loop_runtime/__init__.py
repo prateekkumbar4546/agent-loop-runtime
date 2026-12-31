@@ -104,6 +104,17 @@ from .kv_eviction import (
     PlannedEviction,
     verify_eviction,
 )
+from .kv_offload import (
+    EVENT_KINDS,
+    FINDING_KINDS,
+    STATES,
+    TIERS,
+    OffloadAudit,
+    OffloadEvent,
+    OffloadFinding,
+    TieredOffloadConfig,
+    audit_offload_trace,
+)
 from .kv_quant import (
     KV_QUANT_POLICIES,
     KV_QUANT_SCHEMES,
@@ -231,7 +242,7 @@ from .tp_shard import (
 )
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.24.0"
+__version__ = "0.25.0"
 
 __all__ = [
     "Action",
@@ -432,4 +443,13 @@ __all__ = [
     "TPShardReport",
     "TPShardRequest",
     "verify_rank_reports",
+    "EVENT_KINDS",
+    "FINDING_KINDS",
+    "STATES",
+    "TIERS",
+    "OffloadAudit",
+    "OffloadEvent",
+    "OffloadFinding",
+    "TieredOffloadConfig",
+    "audit_offload_trace",
 ]
