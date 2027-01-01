@@ -240,9 +240,23 @@ from .tp_shard import (
     TPShardRequest,
     verify_rank_reports,
 )
+from .pipeline_schedule import (
+    PIPELINE_POLICIES,
+    PipelineAudit,
+    PipelineContract,
+    PipelineEvent,
+    PipelineFinding,
+    PipelinePlan,
+    PipelinePlanner,
+    PipelinePolicyChoice,
+    PipelineReport,
+    PipelineRequest,
+    ScheduledTask,
+    audit_pipeline_trace,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.25.0"
+__version__ = "0.26.0"
 
 __all__ = [
     "Action",
@@ -452,4 +466,16 @@ __all__ = [
     "OffloadFinding",
     "TieredOffloadConfig",
     "audit_offload_trace",
+    "PIPELINE_POLICIES",
+    "PipelineAudit",
+    "PipelineContract",
+    "PipelineEvent",
+    "PipelineFinding",
+    "PipelinePlan",
+    "PipelinePlanner",
+    "PipelinePolicyChoice",
+    "PipelineReport",
+    "PipelineRequest",
+    "ScheduledTask",
+    "audit_pipeline_trace",
 ]

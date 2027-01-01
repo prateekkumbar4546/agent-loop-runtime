@@ -20,6 +20,7 @@ window KV eviction contracts, tool call idempotency and
 replay guard contracts, mixture of experts routing and
 capacity contracts, tensor parallel KV shard consistency
 contracts, KV cache tiered offloading contracts,
+pipeline parallel microbatch schedule contracts,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -89,6 +90,8 @@ python3 eval/run_tp_shard_eval.py
 python3 examples/run_tp_shard_example.py
 python3 eval/run_kv_offload_eval.py
 python3 examples/run_kv_offload_example.py
+python3 eval/run_pipeline_schedule_eval.py
+python3 examples/run_pipeline_schedule_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2305,6 +2308,57 @@ accounting, not a link model, with no latency, queueing, or choice of
 which block moves. Read the numbers as an audit check on the record, not
 a serving measurement.
 
+## Pipeline parallel microbatch schedule contracts
+
+Pipeline parallelism splits a model into stages on different devices and
+streams microbatches through them. GPipe runs every forward pass on a
+stage before any backward pass, which keeps every microbatch activation
+alive on the early stages until the backward sweep reaches it. One
+forward one backward (1F1B) caps how many microbatches a stage may hold
+in flight, so activations are freed sooner, and a scheduler that breaks
+the cap quietly restores the memory peak the schedule was chosen to
+avoid. A backward that starts before its gradient arrives from the next
+stage computes with whatever the gradient buffer happens to hold, and
+two tasks booked on one stage at the same time mean the recorded
+timeline cannot have happened at all.
+
+`PipelinePlanner` replays both schedules under the dependency rules for
+a declared `PipelineRequest`: stages, microbatches, forward and
+backward seconds per stage, and activation bytes per microbatch. It
+reports makespan, bubble fraction, idle seconds per stage, and peak in
+flight microbatches and activation bytes per stage. A
+`PipelineContract` bounds bubble fraction, peak in flight, total peak
+activation bytes, and makespan, names every broken bound, and policy
+choice picks the passing schedule with the lowest total peak activation
+bytes, returning none when nothing passes. `audit_pipeline_trace`
+grades a recorded trace against the same rules: exactly one forward
+and one backward per stage and microbatch, declared durations, one
+task per stage at a time, forward and backward dependencies in time,
+the 1F1B in flight cap of stages minus stage, and GPipe order with no
+backward before the last forward on a stage ends. Findings are
+structured with kind, stage, microbatch, and detail, and a trace under
+a caller stated minimum task count reads `unknown` rather than passing
+by vacuity.
+
+In the seeded eval below, uniform families shared a makespan under both
+schedules while 1F1B cut the peak in flight count from every
+microbatch to the stage cap, 63.8000 to 8.0000 in the many microbatch
+family, and was chosen whenever the contract passed. Few microbatches
+on eight stages chose none in every scenario, bubble 0.6407 against a
+0.30 bound, and the straggler family also chose none, with 1F1B paying
+110.0000 seconds against GPipe at 105.0000 under this greedy planner.
+Seeded fault injection failed every injected fault in every scenario
+and named the expected kind each time: stage overlap, forward and
+backward dependency, duplicate and missing task, unknown stage and
+microbatch, duration mismatch, invalid interval, in flight cap, and
+GPipe order, with clean traces passing. The limits are plain: task
+seconds are declared constants with no communication, launch, or
+optimizer cost, activation bytes are one figure per microbatch per
+stage with no checkpointing or offloading, the planner is a greedy
+list scheduler rather than a search for an optimal schedule, and
+interleaved or zero bubble variants are out of scope. Read the numbers
+as a schedule gate and an audit check, not a training measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3454,6 +3508,50 @@ the finding in a trace that recorded the fault, not that a real stale
 restore would announce itself. Nothing ran on a GPU, and the module says
 so.
 
+## Evaluation: pipeline parallel schedule contracts
+
+`eval/run_pipeline_schedule_eval.py` replays each seeded family under
+both schedules: a balanced 4 stage pipeline, 8 stages with many
+microbatches, 8 stages with too few microbatches, backward heavy
+stages at 3 seconds against 1 second forwards, and one straggler stage
+at twice the task seconds, 10 scenarios per family at seed 42 with
+seeded microbatch counts around each shape. Shapes are scenario
+inputs, not measurements from a training run. Activation bytes are
+1 MiB per microbatch per stage. The contract bounds bubble fraction
+at 0.30 and peak in flight microbatches at 8. A second seeded pass
+injects one named fault at a time into a clean 1F1B trace.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Stages | Makespan GPipe | Makespan 1F1B | Bubble GPipe | Bubble 1F1B | Peak in flight GPipe | Peak in flight 1F1B | Chosen 1F1B | Chosen none |
+|---|---|---|---|---|---|---|---|---|---|
+| balanced_small | 4 | 34.2000 | 34.2000 | 0.2681 | 0.2681 | 8.4000 | 4.0000 | 0.8000 | 0.2000 |
+| many_microbatches | 8 | 212.4000 | 212.4000 | 0.0989 | 0.0989 | 63.8000 | 8.0000 | 1.0000 | 0.0000 |
+| few_microbatches | 8 | 33.0000 | 33.0000 | 0.6407 | 0.6407 | 4.0000 | 4.0000 | 0.0000 | 1.0000 |
+| backward_heavy | 4 | 77.6000 | 77.6000 | 0.1552 | 0.1552 | 16.4000 | 4.0000 | 1.0000 | 0.0000 |
+| straggler_stage | 4 | 105.0000 | 110.0000 | 0.4290 | 0.4548 | 16.0000 | 4.0000 | 0.0000 | 1.0000 |
+
+Seeded fault injection, fraction of traces the audit failed and
+fraction naming the expected kind: clean 0.0000 failed, and stage
+overlap, forward dependency, backward dependency, duplicate task,
+missing task, unknown stage, unknown microbatch, duration mismatch,
+invalid interval, in flight cap exceeded, and GPipe order each 1.0000
+failed and 1.0000 naming the expected kind.
+
+Read the few microbatches row first. Four microbatches cannot fill
+eight stages under either schedule, bubble sits at 0.6407, and the
+contract chooses none in every scenario: the fix is more microbatches
+or fewer stages, not a different interleaving. In the uniform families
+both schedules shared a makespan to four decimal places, so the choice
+was decided on memory, where 1F1B held the peak at the stage cap while
+GPipe held every microbatch. The straggler row is the honest counter
+case: under this greedy planner 1F1B paid 5 extra seconds of makespan
+for its lower peak, and neither schedule passed the bubble bound.
+Fault injection is synthetic corruption of the record, not an
+observation from a training cluster, and detection means the audit
+named the finding in a trace that recorded the fault. Nothing ran on
+a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -3517,6 +3615,11 @@ agent_loop_runtime/
   kv_offload.py   KV cache tiered offloading contracts,
                   GPU, CPU, and disk residency state
                   machine, verified restore, eviction order
+  pipeline_schedule.py
+                  pipeline parallel microbatch schedule
+                  contracts, GPipe and 1F1B planning,
+                  bubble and peak activation accounting,
+                  recorded trace audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3557,6 +3660,8 @@ agent_loop_runtime/
                   seeded tensor parallel KV shard eval
   kv_offload_eval.py
                   seeded KV cache tiered offloading eval
+  pipeline_schedule_eval.py
+                  seeded pipeline schedule eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3603,11 +3708,25 @@ eval/run_tp_shard_eval.py
 examples/run_tp_shard_example.py
 eval/run_kv_offload_eval.py
 examples/run_kv_offload_example.py
+eval/run_pipeline_schedule_eval.py
+examples/run_pipeline_schedule_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Pipeline schedule planning is accounting under declared
+  task seconds, not a training measurement. There is no
+  communication time between stages, no kernel launch or
+  synchronization cost, no gradient accumulation or
+  optimizer step, and no variance between microbatches.
+  Activation bytes are one declared figure per microbatch
+  per stage, with no gradient checkpointing, activation
+  offloading, or uneven layer splits. The planner is a
+  greedy list scheduler with fixed priorities, and
+  interleaved or zero bubble variants are out of scope.
+  The audit grades a recorded trace, so consistently wrong
+  recorded times cannot be caught.
 - KV cache tiered offloading audit grades a recorded
   trace under a declared tier config, not a real serving
   engine. An omitted event cannot be caught, checksum

@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.26.0 - 2026-12-31
+
+Pipeline parallel microbatch schedule contracts.
+Pipeline parallelism streams microbatches through model
+stages on different devices, and the two classic schedules
+trade memory against strictness: GPipe runs every forward
+on a stage before any backward and holds every microbatch
+activation until the backward sweep, while 1F1B caps the
+microbatches a stage holds in flight so activations free
+sooner. A scheduler that breaks the cap quietly restores
+the GPipe memory peak, a backward that starts before its
+gradient arrives from the next stage computes with
+whatever the gradient buffer holds, and two tasks booked
+on one stage at once mean the recorded timeline cannot
+have happened.
+
+- New `PipelineRequest`, `PipelinePlanner`, `PipelinePlan`,
+  `PipelineContract`, `PipelineReport`,
+  `PipelinePolicyChoice`, `ScheduledTask`, `PipelineEvent`,
+  `PipelineFinding`, `PipelineAudit`, and
+  `audit_pipeline_trace` in `pipeline_schedule.py`, pure
+  Python accounting and audit with no model, devices, or
+  communication. Callers declare stages, microbatches,
+  forward and backward seconds per stage, and activation
+  bytes per microbatch. The planner replays GPipe, forward
+  first with no backward before the last forward on a
+  stage, and 1F1B, backward first under an in flight cap
+  of stages minus stage, under the dependency rules and
+  one task per stage at a time. Plans report makespan,
+  bubble fraction, idle seconds, and peak in flight
+  microbatches and activation bytes per stage. Contracts
+  bound bubble, peak in flight, total peak activation
+  bytes, and makespan, name every broken bound, reject an
+  empty contract, and policy choice picks the passing
+  schedule with the lowest total peak activation bytes,
+  returning none when nothing passes. The audit grades a
+  recorded trace: exactly one forward and one backward per
+  stage and microbatch, declared durations, no stage
+  overlap, forward and backward dependencies in time, the
+  1F1B cap, and GPipe order, with thin evidence reading
+  unknown. Limits stated in the module: declared task
+  seconds with no communication, launch, or optimizer
+  cost, one activation figure per microbatch per stage
+  with no checkpointing or offloading, a greedy list
+  scheduler rather than an optimal schedule search, and
+  no interleaved or zero bubble variants.
+- New example, `examples/run_pipeline_schedule_example.py`,
+  and seeded eval, `eval/run_pipeline_schedule_eval.py`
+  (seed 42, 10 scenarios per family): uniform families
+  shared a makespan under both schedules while 1F1B cut
+  peak in flight from every microbatch to the stage cap,
+  63.8000 to 8.0000 with many microbatches, and was chosen
+  whenever the contract passed. Few microbatches on eight
+  stages chose none in every scenario at bubble 0.6407
+  against a 0.30 bound, and the straggler family chose
+  none with 1F1B at 110.0000 seconds against GPipe at
+  105.0000 under the greedy planner. Seeded fault
+  injection failed every injected fault in every scenario
+  and named the expected kind each time, 11 fault kinds
+  covering stage overlap, forward and backward dependency,
+  duplicate and missing task, unknown stage and
+  microbatch, duration mismatch, invalid interval, in
+  flight cap, and GPipe order, with clean traces passing.
+  49 new tests, 892 total.
+
 ## 0.25.0 - 2026-12-31
 
 KV cache tiered offloading contracts. A serving stack
