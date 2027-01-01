@@ -271,9 +271,27 @@ from .expert_parallel import (
     TokenRoute,
     audit_all_to_all,
 )
+from .grad_accum import (
+    GRAD_ACCUM_POLICIES,
+    GRAD_FINDING_KINDS,
+    DeclaredStep,
+    GradAccumAudit,
+    GradAccumContract,
+    GradAccumPlanner,
+    GradAccumPolicyChoice,
+    GradAccumReport,
+    GradAccumRequest,
+    GradFinding,
+    GradStepRecord,
+    LossScalerConfig,
+    Microbatch,
+    ScalerStep,
+    audit_grad_steps,
+    simulate_scaler,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.27.0"
+__version__ = "0.28.0"
 
 __all__ = [
     "Action",
@@ -510,4 +528,20 @@ __all__ = [
     "PlannedSlot",
     "TokenRoute",
     "audit_all_to_all",
+    "GRAD_ACCUM_POLICIES",
+    "GRAD_FINDING_KINDS",
+    "DeclaredStep",
+    "GradAccumAudit",
+    "GradAccumContract",
+    "GradAccumPlanner",
+    "GradAccumPolicyChoice",
+    "GradAccumReport",
+    "GradAccumRequest",
+    "GradFinding",
+    "GradStepRecord",
+    "LossScalerConfig",
+    "Microbatch",
+    "ScalerStep",
+    "audit_grad_steps",
+    "simulate_scaler",
 ]

@@ -95,6 +95,8 @@ python3 eval/run_pipeline_schedule_eval.py
 python3 examples/run_pipeline_schedule_example.py
 python3 eval/run_expert_parallel_eval.py
 python3 examples/run_expert_parallel_example.py
+python3 eval/run_grad_accum_eval.py
+python3 examples/run_grad_accum_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2420,6 +2422,69 @@ claiming equivalence, and expert replication and shared experts are
 out of scope. Read the numbers as a traffic gate and an audit check,
 not a serving measurement.
 
+## Gradient accumulation and loss scale contracts
+
+Gradient accumulation splits one optimizer step into microbatches, and
+the split hides two quiet errors. A microbatch loss is usually a mean
+over its supervised tokens, so dividing every microbatch gradient by
+the accumulation step count gives a token in a short microbatch more
+weight than a token in a long one: with packed sequences, variable
+lengths, or a short final microbatch, the optimizer follows a gradient
+that no declared objective produced. A fixed nominal token divisor
+keeps per token weight flat only in shape; when actual tokens fall
+short of nominal, the total weight drifts below one and the effective
+learning rate drifts with it. The second error is the dynamic loss
+scale state machine used with half precision training: a step applied
+on overflow writes non finite updates into the weights, a clean step
+skipped without cause wastes data, and a scale that ignores the
+declared growth and backoff rules means the recorded run is not the
+run the config describes.
+
+`GradAccumPlanner` replays four weighting policies over a declared
+group: microbatches with supervised token counts, sample counts, and
+mean loss per token, a nominal token count, a scaler config, and the
+overflow flag of each declared step. Equal microbatch weighting is the
+divide by accumulation steps rule, token weighting is exact for a
+token mean objective, sample weighting is exact for a sample mean
+objective, and nominal token weighting is the fixed divisor rule.
+Plans report weights, total weight, token weight distortion as the
+ratio of largest to smallest effective per token weight, weighted loss
+against the token weighted loss, a gradient norm upper bound when
+every microbatch declares a norm, and the scaler outcome: applied and
+skipped steps and the final scale. A `GradAccumContract` bounds
+distortion, loss bias, total weight deviation, and skipped fraction,
+names every broken bound, and policy choice picks the passing policy
+with the lowest distortion, returning none when nothing passes.
+`audit_grad_steps` grades recorded optimizer steps against the
+declared steps and the scaler rules: one record per declared step with
+the declared microbatch count, token total, and overflow flag, no step
+applied on overflow, no clean step skipped, scale before and after
+matching the state machine and its bounds, and total weight matching
+the stated policy. Findings are structured, and records under a caller
+stated minimum read `unknown` rather than passing by vacuity.
+
+In the seeded eval below, variable packed lengths pushed equal
+microbatch distortion to 13.6000 with a mean loss bias of 0.9393,
+while token weighting held distortion at 1.0000 in every family. A
+short final microbatch alone gave distortion 8.0000 under equal
+weighting. Where actual tokens ran far below the nominal divisor, the
+nominal policy total weight fell to 0.3609, so the effective learning
+rate would run at about a third of the declared value. An overflow
+burst skipped 0.2000 of steps and drove the final scale down to 8.0
+from 1024. Seeded fault injection failed every injected fault in every
+scenario and named the expected kind each time, 12 fault kinds
+covering steps applied on overflow, clean steps skipped, missing,
+duplicate, and unknown steps, overflow mismatch, scale out of bounds,
+wrong scale before and after, and wrong microbatch count, token
+total, and weight total, with clean records passing. The limits are
+plain: declared microbatch summaries, not real gradients, token
+weighting is the right target only for a token mean objective, the
+scaler model covers growth and backoff over declared overflow flags
+with no clipping, unscaling order, or optimizer state, and data
+parallel gradient averaging across ranks is out of scope. Read the
+numbers as a weighting gate and an audit check, not a training
+measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3657,6 +3722,50 @@ of the record, not an observation from a cluster, and detection means
 the audit named the finding in a trace that recorded the fault.
 Nothing ran on a GPU, and the module says so.
 
+## Evaluation: gradient accumulation and loss scale contracts
+
+`eval/run_grad_accum_eval.py` replays each seeded family under all
+four weighting policies: uniform token counts, variable packed
+lengths, a short final microbatch, actual tokens far below the nominal
+divisor, and an overflow burst under the loss scaler, 10 scenarios per
+family at seed 42 with eight microbatches per group and 40 declared
+steps. Shapes are scenario inputs, not measurements from a training
+run. Mean loss falls as token count rises in the variable families, so
+weighting bias has a direction to measure. The contract bounds token
+weight distortion at 1.25, loss bias at 0.02, and total weight
+deviation at 0.05. A second seeded pass injects one named fault at a
+time into clean recorded optimizer steps.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Distortion equal | Distortion token | Loss bias equal | Total weight nominal | Skipped | Final scale | Chosen token | Chosen none |
+|---|---|---|---|---|---|---|---|---|
+| uniform | 1.0000 | 1.0000 | 0.0000 | 1.0000 | 0.0250 | 4096.0 | 0.0000 | 0.0000 |
+| variable_length | 13.6000 | 1.0000 | 0.9393 | 0.7641 | 0.0250 | 4096.0 | 1.0000 | 0.0000 |
+| short_tail | 8.0000 | 1.0000 | 0.3765 | 0.8906 | 0.0250 | 4096.0 | 1.0000 | 0.0000 |
+| nominal_mismatch | 1.9333 | 1.0000 | 0.1035 | 0.3609 | 0.0250 | 4096.0 | 1.0000 | 0.0000 |
+| overflow_burst | 2.9000 | 1.0000 | 0.1006 | 0.9437 | 0.2000 | 8.0 | 1.0000 | 0.0000 |
+
+Seeded fault injection, fraction of traces the audit failed and
+fraction naming the expected kind: clean 0.0000 failed, and applied on
+overflow, duplicate step, missing step, overflow mismatch, scale out
+of bounds, skipped without overflow, unknown step, wrong microbatch
+count, wrong scale after, wrong scale before, wrong token total, and
+wrong weight total each 1.0000 failed and 1.0000 naming the expected
+kind.
+
+Read the uniform row first. When every microbatch carries the nominal
+token count, all four policies coincide, distortion sits at 1.0000,
+and the tie break keeps the earlier equal microbatch policy, which is
+why chosen token reads 0.0000 there: the weighting rule only matters
+when token counts vary. Where they vary, equal weighting distorts per
+token weight by the token count ratio and biases the loss toward short
+microbatches, and the nominal divisor trades that distortion for total
+weight drift. Fault injection is synthetic corruption of the record,
+not an observation from a training cluster, and detection means the
+audit named the finding in a trace that recorded the fault. Nothing
+ran on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -3730,6 +3839,11 @@ agent_loop_runtime/
                   contracts, capacity dropping and
                   rerouting, send and receive symmetry,
                   dispatch and combine audit
+  grad_accum.py   gradient accumulation weighting and
+                  dynamic loss scale contracts, token
+                  weight distortion, total weight drift,
+                  scaler growth and backoff, recorded
+                  optimizer step audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3774,6 +3888,9 @@ agent_loop_runtime/
                   seeded pipeline schedule eval
   expert_parallel_eval.py
                   seeded expert parallel all to all eval
+  grad_accum_eval.py
+                  seeded gradient accumulation and loss
+                  scale eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3824,11 +3941,22 @@ eval/run_pipeline_schedule_eval.py
 examples/run_pipeline_schedule_example.py
 eval/run_expert_parallel_eval.py
 examples/run_expert_parallel_example.py
+eval/run_grad_accum_eval.py
+examples/run_grad_accum_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Gradient accumulation planning is accounting over declared
+  microbatch summaries, not a training measurement. A
+  microbatch never declared cannot be caught, token
+  weighting is the right target only for a token mean
+  objective, the scaler model is growth and backoff over
+  declared overflow flags with no gradient clipping,
+  unscaling order, or optimizer state, and data parallel
+  gradient averaging across ranks and partial group carry
+  are out of scope.
 - Expert parallel planning is accounting over a declared
   route snapshot, not a live collective. A route never
   declared cannot be caught, bytes are one declared figure

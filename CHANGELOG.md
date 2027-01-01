@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.28.0 - 2027-01-01
+
+Gradient accumulation and loss scale contracts. A
+microbatch loss is usually a mean over its supervised
+tokens, so dividing every microbatch gradient by the
+accumulation step count gives a token in a short
+microbatch more weight than a token in a long one, and a
+fixed nominal token divisor lets the total weight, and
+with it the effective learning rate, drift when actual
+tokens fall short of nominal. The dynamic loss scale
+state machine adds its own quiet failures: a step applied
+on overflow, a clean step skipped without cause, and a
+scale that ignores the declared growth and backoff rules.
+
+- New `Microbatch`, `LossScalerConfig`, `DeclaredStep`,
+  `GradAccumRequest`, `GradAccumPlanner`, `GradAccumPlan`,
+  `GradAccumContract`, `GradAccumReport`,
+  `GradAccumPolicyChoice`, `ScalerStep`,
+  `simulate_scaler`, `GradStepRecord`, `GradFinding`,
+  `GradAccumAudit`, and `audit_grad_steps` in
+  `grad_accum.py`, pure Python accounting and audit with
+  no model, tensors, or GPU. Callers declare one
+  accumulation group as microbatches with supervised
+  token counts, sample counts, and mean loss per token, a
+  nominal token count, a scaler config, and the overflow
+  flag of each declared step. Four weighting policies
+  replay the same group: equal microbatch, token
+  weighted, sample weighted, and nominal token. Plans
+  report weights, total weight and its deviation from
+  one, token weight distortion, weighted loss against
+  the token weighted loss, a gradient norm upper bound
+  when norms are declared, and the scaler outcome over
+  the declared overflow flags. Contracts bound
+  distortion, loss bias, total weight deviation, and
+  skipped fraction, name every broken bound, reject an
+  empty contract, and policy choice picks the passing
+  policy with the lowest distortion, returning none when
+  nothing passes. The audit grades recorded optimizer
+  steps against the declared steps and the scaler rules:
+  one record per declared step, declared microbatch
+  count, token total, and overflow flag, no step applied
+  on overflow, no clean step skipped, scale before and
+  after matching the state machine and its bounds, and
+  total weight matching the stated policy, with thin
+  evidence reading unknown. Limits stated in the module:
+  declared microbatch summaries rather than real
+  gradients, token weighting as the right target only
+  for a token mean objective, growth and backoff over
+  declared overflow flags with no clipping, unscaling
+  order, or optimizer state, and no data parallel
+  gradient averaging across ranks.
+- New example, `examples/run_grad_accum_example.py`, and
+  seeded eval, `eval/run_grad_accum_eval.py` (seed 42,
+  10 scenarios per family): variable packed lengths
+  pushed equal microbatch distortion to 13.6000 with
+  mean loss bias 0.9393 while token weighting held
+  distortion at 1.0000, a short final microbatch gave
+  distortion 8.0000 under equal weighting, actual tokens
+  far below nominal dropped the nominal policy total
+  weight to 0.3609, and an overflow burst skipped 0.2000
+  of steps and drove the final scale to 8.0 from 1024.
+  Seeded fault injection failed every injected fault in
+  every scenario and named the expected kind each time,
+  12 fault kinds covering steps applied on overflow,
+  clean steps skipped, missing, duplicate, and unknown
+  steps, overflow mismatch, scale bounds, wrong scale
+  before and after, and wrong microbatch count, token
+  total, and weight total, with clean records passing.
+  37 new tests, 978 total.
+
 ## 0.27.0 - 2026-12-31
 
 Expert parallel all to all routing contracts. Expert
