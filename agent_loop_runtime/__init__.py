@@ -340,9 +340,25 @@ from .context_parallel import (
     merge_attention_partials,
     partial_from_logits,
 )
+from .activation_checkpoint import (
+    ACTIVATION_CHECKPOINT_FINDING_KINDS,
+    ACTIVATION_CHECKPOINT_POLICIES,
+    ActivationCheckpointAudit,
+    ActivationCheckpointContract,
+    ActivationCheckpointFinding,
+    ActivationCheckpointLayerRecord,
+    ActivationCheckpointPlan,
+    ActivationCheckpointPlanner,
+    ActivationCheckpointPolicyChoice,
+    ActivationCheckpointReport,
+    ActivationCheckpointRequest,
+    CheckpointLayer,
+    PlannedSegment,
+    audit_activation_checkpoint_layers,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 
 __all__ = [
     "Action",

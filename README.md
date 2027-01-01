@@ -27,6 +27,8 @@ fully sharded data parallel contracts with gathered
 buffer and prefetch accounting,
 context parallel ring attention contracts with
 contiguous, zigzag, and striped sequence cuts,
+activation checkpointing contracts with selective,
+full, uniform, and peak optimal segment policies,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -108,6 +110,8 @@ python3 eval/run_fsdp_shard_eval.py
 python3 examples/run_fsdp_shard_example.py
 python3 eval/run_context_parallel_eval.py
 python3 examples/run_context_parallel_example.py
+python3 eval/run_activation_checkpoint_eval.py
+python3 examples/run_activation_checkpoint_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2723,6 +2727,86 @@ backward ring traffic, packed sequences, or allocator modelling.
 Read the numbers as a cut gate and an audit check, not a training
 measurement.
 
+## Activation checkpointing contracts
+
+Training memory is often not the weights. It is the activations
+saved during the forward pass so the backward pass can use them,
+and that term grows with layers and tokens while the weights stay
+fixed. Activation checkpointing trades compute for that memory:
+keep only the input tensor at the start of a segment of layers,
+throw the interior activations away, and recompute the segment
+forward during backward. Segment length decides the peak, which
+is every boundary plus the largest segment interior, so the best
+length balances the two terms. The textbook square root rule only
+balances them when a boundary costs about as much as one layer of
+saved activations; when boundaries are cheap next to saved
+tensors, shorter segments win, and uneven layers move the optimum
+again. Full checkpointing repeats one whole forward pass, roughly
+a third more compute against a backward pass that costs about two
+forwards. Selective recompute drops only a declared subset of each
+layer, the large cheap to recompute part such as attention
+probabilities, and repeats only that subset, saving less memory
+for far less compute. And a segment containing dropout only
+reproduces its activations if the random state at the segment
+start was saved and restored; recomputing with a fresh state
+gives gradients for a forward pass that never happened, with no
+error anywhere.
+
+`ActivationCheckpointPlanner` replays six policies, none,
+selective, full, uniform at the declared or square root segment
+length, uniform at the peak optimal length found by trying every
+length, and uniform with selective recompute inside each segment,
+over declared layers: saved bytes, boundary bytes, the selective
+drop subset and its recompute flops, forward and backward flops,
+and whether the layer is stochastic, plus a compute rate, fixed
+resident bytes, and per boundary and per recompute overheads.
+Plans report segments with layer ranges, boundary and interior
+bytes, and recompute flops, boundary count, bytes kept after the
+forward pass, the rematerialisation peak, peak activation and
+peak bytes, memory saved against saving everything, recompute
+fraction, overhead, and step time. An
+`ActivationCheckpointContract` bounds peak bytes, step time,
+recompute fraction, memory saved fraction, and boundary count,
+names every broken bound, and rejects an empty contract; policy
+choice picks the passing policy with the lowest step time, then
+the lowest peak, returning none when none pass.
+`audit_activation_checkpoint_layers` grades recorded per layer
+evidence against a policy: every layer records exactly once,
+claimed saved bytes recompute from the policy, a boundary is
+saved exactly at segment starts, interior activations are not
+quietly kept, recompute happens exactly once where the policy
+requires it and never where it does not, claimed recompute flops
+match the layer, and a stochastic layer under a recomputing
+policy saved its random state. Findings are structured, and
+records under a caller stated minimum read `unknown` rather than
+passing by vacuity.
+
+In the seeded eval below, an 80 layer stack that only fits a
+45 GB peak budget with checkpointing chose uniform segments with
+selective recompute inside them in every scenario, peak 42.05 GB
+against 71.96 GB saving everything, at a recompute fraction of
+0.333. A small stack where saving everything already fits chose
+none, because recompute there is pure cost. An attention heavy
+stack under a recompute cap chose selective, dropping most saved
+bytes for a recompute fraction of 0.017. A heterogeneous stack
+chose the searched optimal segment length, the only policy under
+its peak budget, where the square root length misses. A stack
+whose boundaries are nearly as large as everything a layer saves
+chose uniform, because checkpointing every layer there saves
+almost nothing. Seeded fault injection failed every injected
+fault in every scenario and named the expected kind each time,
+12 fault kinds covering duplicate, missing, and unknown layers,
+wrong saved byte and recompute flop claims, interior activations
+quietly kept, missing and unexpected boundaries, missing, double,
+and unexpected recompute, and random state not saved, with clean
+records passing. The limits are plain: declared layer sizes and
+flop counts, not a training step, a conservative peak that holds
+every boundary while the last segment rematerialises, one
+declared selective subset per layer, and an audit that checks
+random state was recorded as saved, not that the restored state
+was the right one. Read the numbers as a policy gate and an audit
+check, not a training measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -4153,6 +4237,50 @@ not an observation from a cluster, and detection means the audit
 named the finding in a trace that recorded the fault. Nothing ran
 on a GPU, and the module says so.
 
+## Evaluation: activation checkpointing contracts
+
+`eval/run_activation_checkpoint_eval.py` replays each seeded
+family under all six policies: a large stack that only fits a
+peak budget with checkpointing, a small stack where saving
+everything already fits, an attention heavy stack where selective
+recompute drops most saved bytes cheaply, a heterogeneous stack
+where the square root segment length misses the peak budget, and
+a stack whose boundary tensors are nearly as large as everything
+a layer saves, 10 scenarios per family at seed 42 with declared
+layer sizes and compute rate jittered by up to five percent.
+Shapes are scenario inputs, not measurements from a training
+run. Each family carries its own contract. A second seeded pass
+injects one named fault at a time into clean recorded layers.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Peak chosen GB | Peak none GB | Step chosen | Step none | Recompute | Memory saved | Chosen |
+|---|---|---|---|---|---|---|---|
+| memory_bound_large | 42.05 | 71.96 | 19.6542 | 14.7204 | 0.333 | 0.936 | uniform_selective 10/10 |
+| compute_bound_small | 11.22 | 11.22 | 0.3590 | 0.3590 | 0.000 | 0.000 | none 10/10 |
+| selective_attention_heavy | 46.61 | 71.48 | 14.8665 | 14.5441 | 0.017 | 0.790 | selective 10/10 |
+| heterogeneous_layers | 32.64 | 49.36 | 11.6220 | 8.6670 | 0.333 | 0.864 | uniform_optimal 10/10 |
+| boundary_expensive | 47.06 | 72.18 | 19.2864 | 14.4445 | 0.333 | 0.781 | uniform 10/10 |
+
+Seeded fault injection detected 130 of 130 trials: clean records
+passed, and double recompute, duplicate layer, missing boundary,
+missing layer, missing recompute, random state not saved, saved
+interior activations, unexpected boundary, unexpected recompute,
+unknown layer, wrong recompute flops, and wrong saved bytes each
+failed and named the expected kind in every scenario.
+
+Read the memory bound and compute bound rows together. The same
+planner that spends a third more compute to fit a peak budget
+refuses to spend anything when saving everything already fits,
+and the selective row shows the middle ground: most of the
+memory saving for a recompute fraction of 0.017 instead of
+0.333, which is why the contract bounds both quantities instead
+of letting either one decide alone. Fault injection is synthetic
+corruption of the record, not an observation from a training
+cluster, and detection means the audit named the finding in a
+trace that recorded the fault. Nothing ran on a GPU, and the
+module says so.
+
 ## Project layout
 
 ```
@@ -4250,6 +4378,13 @@ agent_loop_runtime/
                   imbalance, masked step and exposed
                   forwarding accounting, online softmax
                   partial merge, recorded ring audit
+  activation_checkpoint.py
+                  activation checkpointing contracts,
+                  selective, full, uniform, and peak
+                  optimal segment policies, boundary and
+                  rematerialisation peak accounting,
+                  recompute and memory saved contracts,
+                  recorded layer audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -4306,6 +4441,8 @@ agent_loop_runtime/
   context_parallel_eval.py
                   seeded context parallel ring
                   attention eval
+  activation_checkpoint_eval.py
+                  seeded activation checkpointing eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -4364,11 +4501,24 @@ eval/run_fsdp_shard_eval.py
 examples/run_fsdp_shard_example.py
 eval/run_context_parallel_eval.py
 examples/run_context_parallel_example.py
+eval/run_activation_checkpoint_eval.py
+examples/run_activation_checkpoint_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Activation checkpointing planning is accounting over
+  declared layer sizes and flop counts, not a training
+  measurement. The peak holds every boundary while the
+  largest segment rematerialises, selective recompute is
+  one declared subset per layer with no per operator
+  choice, backward flops default to twice forward, and
+  the audit checks random state was recorded as saved,
+  not that the restored state or the recomputed
+  activations were right. Allocator reuse, saved tensor
+  compression, and activation offloading are out of
+  scope.
 - Context parallel planning is accounting over declared
   shapes and rates, not a training measurement. The
   compute rate folds head count and hardware into one

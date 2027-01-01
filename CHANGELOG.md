@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.32.0 - 2027-01-01
+
+Activation checkpointing contracts. The activations saved
+for backward grow with layers and tokens while the weights
+stay fixed, so checkpointing keeps only segment boundary
+inputs and recomputes each segment forward during
+backward. Segment length decides the peak, boundaries
+plus the largest segment interior, and the square root
+rule only balances those terms when a boundary costs
+about as much as one layer of saved activations; cheap
+boundaries and uneven layers move the optimum. Full
+checkpointing repeats one forward pass, selective
+recompute drops only the large cheap subset of each
+layer, and a stochastic segment only reproduces its
+activations if its random state was saved and restored.
+
+- New `CheckpointLayer`, `ActivationCheckpointRequest`,
+  `ActivationCheckpointPlanner`,
+  `ActivationCheckpointPlan`, `PlannedSegment`,
+  `ActivationCheckpointContract`,
+  `ActivationCheckpointReport`,
+  `ActivationCheckpointPolicyChoice`,
+  `ActivationCheckpointLayerRecord`,
+  `ActivationCheckpointFinding`,
+  `ActivationCheckpointAudit`, and
+  `audit_activation_checkpoint_layers` in
+  `activation_checkpoint.py`, pure Python accounting and
+  audit with no model, tensors, GPU, or autograd.
+  Callers declare layers in forward order with saved
+  bytes, boundary bytes, the selective drop subset and
+  its recompute flops, forward and backward flops, and
+  whether the layer is stochastic, plus a compute rate,
+  fixed resident bytes, an optional segment length, and
+  per boundary and per recompute overheads. Six policies
+  replay the same layers: none, selective, full, uniform
+  at the declared or square root length, uniform at the
+  peak optimal length found by trying every length, and
+  uniform with selective recompute inside each segment.
+  Plans report segments, boundary count and bytes, kept
+  bytes, rematerialisation peak, peak activation and
+  peak bytes, memory saved against saving everything,
+  recompute fraction, overhead, and step time. Contracts
+  bound peak bytes, step time, recompute fraction,
+  memory saved fraction, and boundary count, name every
+  broken bound, and reject an empty contract; policy
+  choice picks the passing policy with the lowest step
+  time. The audit grades recorded layers: one record per
+  layer, claimed saved bytes recomputed, boundaries
+  exactly at segment starts, interior activations not
+  quietly kept, recompute exactly once where required
+  and never where not, claimed recompute flops matched,
+  and random state saved for stochastic layers, with
+  thin evidence reading unknown.
+- Seeded eval in `activation_checkpoint_eval.py` with
+  runner `eval/run_activation_checkpoint_eval.py` and
+  example `examples/run_activation_checkpoint_example.py`.
+  At seed 42, 10 scenarios per family, a memory bound
+  80 layer stack chose uniform with selective recompute
+  in every scenario, peak 42.05 GB against 71.96 GB
+  saving everything at recompute fraction 0.333; a small
+  stack chose none; an attention heavy stack under a
+  recompute cap chose selective at recompute fraction
+  0.017; a heterogeneous stack chose the searched
+  optimal segment length, the only policy under its peak
+  budget; a boundary expensive stack chose uniform.
+  Fault injection detected 130 of 130 trials across
+  clean records and 12 named fault kinds.
+- 33 new tests, 1129 total. Limits are stated in the
+  module: declared layer sizes and flop counts, a
+  conservative peak holding every boundary while the
+  largest segment rematerialises, one declared selective
+  subset per layer, backward flops defaulting to twice
+  forward, and an audit that checks random state was
+  recorded as saved, not that it was the right state.
+
 ## 0.31.0 - 2027-01-01
 
 Context parallel ring attention contracts. Sharding a
