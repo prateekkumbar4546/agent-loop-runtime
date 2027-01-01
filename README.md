@@ -25,6 +25,8 @@ expert parallel all to all routing contracts,
 data parallel gradient bucket contracts,
 fully sharded data parallel contracts with gathered
 buffer and prefetch accounting,
+context parallel ring attention contracts with
+contiguous, zigzag, and striped sequence cuts,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -104,6 +106,8 @@ python3 eval/run_ddp_buckets_eval.py
 python3 examples/run_ddp_buckets_example.py
 python3 eval/run_fsdp_shard_eval.py
 python3 examples/run_fsdp_shard_example.py
+python3 eval/run_context_parallel_eval.py
+python3 examples/run_context_parallel_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2635,6 +2639,90 @@ group link unless the caller declares it, and a gathered buffer
 model with no allocator reuse or fragmentation. Read the numbers
 as a layout gate and an audit check, not a training measurement.
 
+## Context parallel ring attention contracts
+
+Long context attention does not fit on one device, so context
+parallelism shards the sequence across ranks. Each rank owns the
+queries for its shard and the key and value rows for the same
+positions, then key and value shards circulate around a ring: at
+step `s` rank `r` attends its queries against the shard that
+started on rank `(r - s) mod cp`, forwards that shard to the next
+rank while it computes, and merges the per step partial results
+with the online softmax rescaling rule. How the sequence is cut
+decides whether that balances or strands the cluster. A contiguous
+cut gives the last rank almost every causal pair and the first rank
+almost none, so the step ends when the busiest rank ends. A zigzag
+cut pairs an early chunk with a late chunk on every rank and
+balances causal pairs by construction. A striped, block cyclic cut
+also balances pairs, but each rank then owns many disjoint ranges,
+and every extra range is kernel launches, gathers, and position
+bookkeeping that a pair count alone does not price. A fully masked
+step, where every key position is after every query position on
+the rank, has no compute to hide its forward behind, and under a
+contiguous causal cut those masked forwards are provably prunable,
+because every rank that could use the shard already saw it before
+it wrapped around. The merge matters as much as the cut: each step
+produces a partial softmax against its own maximum logit, and
+averaging step outputs, or adding sums taken against different
+maxima, gives a wrong answer that still looks like an attention
+output.
+
+`ContextParallelPlanner` replays three cuts, contiguous, zigzag,
+and striped, over a declared shape: sequence length, context
+parallel degree, layers, key and value heads, head dimension,
+element size, causal or not, a compute rate in attended pairs per
+second, link bandwidth and per exchange latency, saved activation
+bytes per token per layer, and a per range overhead that prices
+fragmentation. Plans report the ranges each rank owns, attended
+pairs per rank and per ring step recomputed from the ranges,
+causal imbalance and utilisation, fully masked steps and the bytes
+forwarded during them, sent bytes per rank, a per rank schedule
+where forwarding overlaps the compute of the step holding the
+shard, step time at the barrier, exposed communication, barrier
+idle time, and peak bytes split into resident key and value rows,
+a double buffered ring buffer for one layer, and saved
+activations. A `ContextParallelContract` bounds imbalance,
+utilisation, masked steps, step time, sent bytes, and peak bytes,
+names every broken bound, and policy choice picks the passing cut
+with the lowest step time, then the lowest peak, returning none
+when none pass. `merge_attention_partials` merges recorded
+partials by rescaling every partial to the global maximum and
+refuses partials that cannot have come from a softmax step, such
+as a positive sum against a negative infinity maximum.
+`audit_context_parallel_steps` grades recorded ring steps against
+the declared shape and cut: every rank records every step exactly
+once, the shard at each step is the one ring order predicts,
+claimed pairs and sent bytes recompute from the ranges, a fully
+masked step claims zero pairs, the declared first query position
+matches the cut so a rank that restarted positions at zero, which
+would corrupt rotary position offsets, is named, and recorded
+merges match the rescaling rule so an averaged merge is caught.
+Findings are structured, and records under a caller stated
+minimum read `unknown` rather than passing by vacuity.
+
+In the seeded eval below, a 128k causal sequence on eight ranks
+chose zigzag in every scenario: contiguous imbalance was 1.875
+with 28 fully masked steps and a 0.1313 second step, zigzag
+imbalance was 1.000 with no masked steps and a 0.0864 second step,
+and striped balanced pairs to 1.050 but paid range overhead on
+every block it owned. A non causal encoder shape chose contiguous
+in every scenario, because every cut balances pairs when nothing
+is masked and one range per rank is cheapest. A slow link shape
+still chose zigzag, but exposed communication rose to 0.5352
+seconds: balancing the cut cannot fix a link that forwarding
+cannot hide behind. Seeded fault injection failed every injected
+fault in every scenario and named the expected kind each time, 15
+fault kinds covering duplicate and missing steps, wrong shard,
+pair, and byte claims, pairs claimed on a masked step, position
+offset resets, unknown rank and step, and duplicate, empty,
+averaged, and mis stated merges, with clean records passing. The
+limits are plain: declared shapes and rates, not a real kernel,
+one ring link per rank with no topology, a schedule that assumes
+forwarding starts with the step holding the shard, and no
+backward ring traffic, packed sequences, or allocator modelling.
+Read the numbers as a cut gate and an audit check, not a training
+measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -4022,6 +4110,49 @@ of the record, not an observation from a cluster, and detection
 means the audit named the finding in a trace that recorded the
 fault. Nothing ran on a GPU, and the module says so.
 
+## Evaluation: context parallel ring attention contracts
+
+`eval/run_context_parallel_eval.py` replays each seeded family
+under all three cuts: a long causal context, a shorter causal
+context on four ranks, a sequence length that does not divide by
+the degree, a non causal encoder shape, and a slow link shape, 10
+scenarios per family at seed 42 with declared compute and
+bandwidth jittered by up to five percent. Shapes are scenario
+inputs, not measurements from a cluster. The contract bounds
+causal imbalance at 1.35 and masked steps at zero. A second seeded
+pass injects one named fault at a time into clean recorded ring
+steps and merges.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Imbalance contiguous | Imbalance zigzag | Imbalance striped | Masked steps contiguous | Step chosen | Step contiguous | Exposed chosen | Chosen |
+|---|---|---|---|---|---|---|---|---|
+| long_causal | 1.875 | 1.000 | 1.050 | 28.0 | 0.0864 | 0.1313 | 0.0176 | zigzag 10/10 |
+| short_causal | 1.750 | 1.000 | 1.136 | 6.0 | 0.0092 | 0.0096 | 0.0070 | zigzag 10/10 |
+| uneven_seq | 1.875 | 1.000 | 1.058 | 28.0 | 0.0637 | 0.0779 | 0.0239 | zigzag 10/10 |
+| noncausal_encoder | 1.000 | 1.000 | 1.059 | 0.0 | 0.0207 | 0.0207 | 0.0124 | contiguous 10/10 |
+| slow_link | 1.875 | 1.000 | 1.048 | 28.0 | 0.6046 | 0.6132 | 0.5352 | zigzag 10/10 |
+
+Seeded fault injection detected 160 of 160 trials: clean records
+passed, and duplicate step, duplicate merge, empty merge
+partials, masked step pairs, merge logsumexp mismatch, merge
+output mismatch, missing step, position offset reset, unknown
+merge rank, unknown rank, unknown step, wrong first position,
+wrong kv rank, wrong pairs, and wrong sent bytes each failed and
+named the expected kind in every scenario.
+
+Read the long causal and non causal rows together. The same
+contract that rejects a contiguous cut for causal attention,
+imbalance 1.875 and 28 masked steps, picks it for the encoder
+shape, where nothing is masked and range overhead is the only
+difference between cuts. The slow link row is the honest bound on
+the whole idea: zigzag still wins, but exposed communication is
+0.5352 of the 0.6046 second step, so the cut is no longer the
+problem. Fault injection is synthetic corruption of the record,
+not an observation from a cluster, and detection means the audit
+named the finding in a trace that recorded the fault. Nothing ran
+on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -4112,6 +4243,13 @@ agent_loop_runtime/
                   buffer transient and prefetch depth
                   accounting, reshard tradeoffs,
                   recorded collective audit
+  context_parallel.py
+                  context parallel ring attention
+                  contracts, contiguous, zigzag, and
+                  striped sequence cuts, causal pair
+                  imbalance, masked step and exposed
+                  forwarding accounting, online softmax
+                  partial merge, recorded ring audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -4165,6 +4303,9 @@ agent_loop_runtime/
   fsdp_shard_eval.py
                   seeded fully sharded data parallel
                   eval
+  context_parallel_eval.py
+                  seeded context parallel ring
+                  attention eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -4221,11 +4362,23 @@ eval/run_ddp_buckets_eval.py
 examples/run_ddp_buckets_example.py
 eval/run_fsdp_shard_eval.py
 examples/run_fsdp_shard_example.py
+eval/run_context_parallel_eval.py
+examples/run_context_parallel_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Context parallel planning is accounting over declared
+  shapes and rates, not a training measurement. The
+  compute rate folds head count and hardware into one
+  caller number, communication is one ring link per rank
+  with no topology, the schedule assumes forwarding
+  overlaps the step holding the shard, and backward ring
+  traffic, packed sequences, padding, and allocator reuse
+  are out of scope. A first position check cannot prove
+  every rotary offset inside a multi range shard is
+  right.
 - Fully sharded data parallel planning is accounting over
   declared unit sizes and compute times, not a training
   measurement. A unit never declared cannot be caught,

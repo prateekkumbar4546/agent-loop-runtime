@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.31.0 - 2027-01-01
+
+Context parallel ring attention contracts. Sharding a
+long sequence across ranks only helps if the cut
+balances causal work: a contiguous cut gives the last
+rank almost every causal pair and leaves early ranks
+with fully masked ring steps that have no compute to
+hide forwarding behind, while a zigzag cut pairing an
+early chunk with a late chunk balances pairs by
+construction and a striped cut balances pairs at the
+price of many disjoint ranges per rank. The per step
+partial softmax results also have to merge by rescaling
+to one maximum; averaging step outputs gives a wrong
+answer that still looks like an attention output.
+
+- New `ContextParallelRequest`, `ContextParallelPlanner`,
+  `ContextParallelPlan`, `PlannedRank`,
+  `ContextParallelContract`, `ContextParallelReport`,
+  `ContextParallelPolicyChoice`, `AttentionPartial`,
+  `MergedAttention`, `merge_attention_partials`,
+  `partial_from_logits`, `ContextParallelStepRecord`,
+  `ContextParallelMergeRecord`,
+  `ContextParallelFinding`, `ContextParallelAudit`, and
+  `audit_context_parallel_steps` in
+  `context_parallel.py`, pure Python accounting and
+  audit with no model, tensors, GPU, or collective
+  library. Three cuts replay the same declared shape:
+  contiguous, zigzag, and striped block cyclic. Plans
+  report ranges per rank, attended pairs per rank and
+  per ring step recomputed from the ranges, causal
+  imbalance and utilisation, fully masked steps and
+  bytes forwarded during them, sent bytes, a schedule
+  where forwarding overlaps the step holding the shard,
+  step time at the barrier, exposed communication,
+  barrier idle time, and peak bytes split into resident
+  key and value rows, a double buffered ring buffer,
+  and saved activations, with a declared per range
+  overhead pricing fragmentation. Contracts bound
+  imbalance, utilisation, masked steps, step time, sent
+  bytes, and peak bytes, name every broken bound, and
+  reject an empty contract; policy choice picks the
+  passing cut with the lowest step time. Partial merges
+  rescale to the global maximum and refuse partials that
+  cannot have come from a softmax step. The audit grades
+  recorded ring steps and merges: one record per rank
+  and step, ring order shard identity, claimed pairs
+  and sent bytes recomputed, zero pairs on fully masked
+  steps, first query position matching the cut so a
+  position offset reset is named, and merges matching
+  the rescaling rule so an averaged merge is caught,
+  with thin evidence reading unknown.
+- Seeded eval in `context_parallel_eval.py` with runner
+  `eval/run_context_parallel_eval.py` and example
+  `examples/run_context_parallel_example.py`. At seed 42,
+  10 scenarios per family, a 128k causal sequence on
+  eight ranks chose zigzag in every scenario, imbalance
+  1.000 and a 0.0864 second step against contiguous
+  imbalance 1.875, 28 masked steps, and 0.1313 seconds;
+  a non causal encoder shape chose contiguous in every
+  scenario; a slow link shape chose zigzag with exposed
+  communication 0.5352 of a 0.6046 second step. Fault
+  injection detected 160 of 160 trials across clean
+  records and 15 named fault kinds.
+- 47 new tests, 1096 total. Limits are stated in the
+  module: declared shapes and rates, one ring link per
+  rank with no topology, no backward ring traffic,
+  packed sequences, padding, or allocator modelling.
+
 ## 0.30.0 - 2027-01-01
 
 Fully sharded data parallel contracts. Replicating

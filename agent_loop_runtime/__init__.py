@@ -320,9 +320,29 @@ from .fsdp_shard import (
     PlannedFsdpUnit,
     audit_fsdp_events,
 )
+from .context_parallel import (
+    CONTEXT_PARALLEL_FINDING_KINDS,
+    CONTEXT_PARALLEL_POLICIES,
+    AttentionPartial,
+    ContextParallelAudit,
+    ContextParallelContract,
+    ContextParallelFinding,
+    ContextParallelMergeRecord,
+    ContextParallelPlan,
+    ContextParallelPlanner,
+    ContextParallelPolicyChoice,
+    ContextParallelReport,
+    ContextParallelRequest,
+    ContextParallelStepRecord,
+    MergedAttention,
+    PlannedRank,
+    audit_context_parallel_steps,
+    merge_attention_partials,
+    partial_from_logits,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 
 __all__ = [
     "Action",
@@ -602,4 +622,22 @@ __all__ = [
     "FsdpUnit",
     "PlannedFsdpUnit",
     "audit_fsdp_events",
+    "CONTEXT_PARALLEL_FINDING_KINDS",
+    "CONTEXT_PARALLEL_POLICIES",
+    "AttentionPartial",
+    "ContextParallelAudit",
+    "ContextParallelContract",
+    "ContextParallelFinding",
+    "ContextParallelMergeRecord",
+    "ContextParallelPlan",
+    "ContextParallelPlanner",
+    "ContextParallelPolicyChoice",
+    "ContextParallelReport",
+    "ContextParallelRequest",
+    "ContextParallelStepRecord",
+    "MergedAttention",
+    "PlannedRank",
+    "audit_context_parallel_steps",
+    "merge_attention_partials",
+    "partial_from_logits",
 ]
