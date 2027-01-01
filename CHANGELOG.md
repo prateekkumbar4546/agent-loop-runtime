@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.29.0 - 2027-01-01
+
+Data parallel gradient bucket contracts. A bucket
+allreduce can launch only when every gradient in the
+bucket is ready on a rank, and completes only when
+every rank has launched it, so bucket membership
+decides how much gradient communication hides behind
+backward compute and how much is exposed after backward
+ends. Reverse registration buckets approximate ready
+order, and when that approximation is wrong one late
+gradient holds a bucket of ready gradients hostage. A
+parameter unused on some rank in some step never
+produces a gradient there, so with unused parameter
+detection off its bucket waits forever and the step
+hangs, and with detection on it is marked ready late.
+
+- New `DdpParameter`, `DdpBucketRequest`,
+  `DdpBucketPlanner`, `DdpBucketPlan`,
+  `DdpBucketContract`, `DdpBucketReport`,
+  `DdpPolicyChoice`, `BucketLaunchRecord`, `DdpFinding`,
+  `DdpBucketAudit`, and `audit_bucket_launches` in
+  `ddp_buckets.py`, pure Python accounting and audit
+  with no model, tensors, GPU, or collective library.
+  Callers declare parameters in registration order with
+  size, dtype, and per rank gradient ready times, with
+  `None` where a parameter is unused, plus world size,
+  bucket cap, bandwidth, per collective latency, and
+  the unused parameter detection setting. Four policies
+  replay the same parameters: reverse registration,
+  ready order, single bucket per dtype, and per
+  parameter. Buckets never mix dtypes, oversize
+  parameters get their own bucket, and frozen
+  parameters are excluded. Plans report bucket
+  membership and bytes, per rank and collective ready
+  times, blocked buckets, unused parameters, a
+  serialized communication schedule with a ring
+  allreduce byte term, exposed time past the end of
+  backward, and overlap. Contracts bound exposed time,
+  bucket count, blocked buckets, total communication
+  time, and overlap fraction, name every broken bound,
+  and reject an empty contract, and policy choice picks
+  the passing policy with the lowest exposed time,
+  returning none when nothing passes. The audit grades
+  recorded launches against the declared parameters and
+  a stated policy: one launch per ready bucket per rank
+  with the declared byte count, no launch before every
+  gradient in the bucket is ready on that rank, no
+  launch of a bucket blocked by an unused parameter,
+  gap free sequence numbers, and launch order agreement
+  across ranks, with thin evidence reading unknown.
+  Limits stated in the module: declared ready times
+  rather than a real backward pass, unused parameters
+  marked ready at one declared time, one serialized
+  communication stream with no topology, hierarchical
+  allreduce, compression, or contention, and no
+  synchronization suppression or sharded optimizer
+  state.
+- New example, `examples/run_ddp_buckets_example.py`,
+  and seeded eval, `eval/run_ddp_buckets_eval.py`
+  (seed 42, 10 scenarios per family): interleaved
+  branches pushed reverse registration exposed
+  communication to 0.0609 seconds against 0.0097 for
+  ready order buckets while uniform layers tied at
+  0.0038, many small parameters exposed 0.0036 under
+  per parameter collectives against 0.0034 for one
+  bucket once latency was charged, an unused branch
+  with detection on exposed 0.0176 with nothing passing
+  the contract, and one large late embedding exposed
+  0.0506 under every policy. Seeded fault injection
+  failed every injected fault in every scenario and
+  named the expected kind each time, 10 fault kinds
+  covering duplicate, missing, premature, and blocked
+  bucket launches, duplicate sequence numbers,
+  sequence gaps, launch order mismatch across ranks,
+  unknown rank and bucket, and wrong byte counts, with
+  clean records passing. 36 new tests, 1014 total.
+
 ## 0.28.0 - 2027-01-01
 
 Gradient accumulation and loss scale contracts. A

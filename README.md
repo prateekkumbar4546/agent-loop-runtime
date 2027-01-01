@@ -22,6 +22,7 @@ capacity contracts, tensor parallel KV shard consistency
 contracts, KV cache tiered offloading contracts,
 pipeline parallel microbatch schedule contracts,
 expert parallel all to all routing contracts,
+data parallel gradient bucket contracts,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -97,6 +98,8 @@ python3 eval/run_expert_parallel_eval.py
 python3 examples/run_expert_parallel_example.py
 python3 eval/run_grad_accum_eval.py
 python3 examples/run_grad_accum_example.py
+python3 eval/run_ddp_buckets_eval.py
+python3 examples/run_ddp_buckets_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2485,6 +2488,75 @@ parallel gradient averaging across ranks is out of scope. Read the
 numbers as a weighting gate and an audit check, not a training
 measurement.
 
+## Data parallel gradient bucket contracts
+
+Data parallel training overlaps gradient communication with backward
+compute by grouping parameter gradients into buckets. A bucket
+allreduce can launch only when every gradient in the bucket is ready
+on a rank, and the collective completes only when every rank has
+launched it, so bucket membership decides how much communication
+hides behind the rest of backward and how much is exposed after
+backward ends. Buckets are usually built in reverse registration
+order, which approximates the order gradients become ready. When the
+approximation is wrong, with shared layers, branches, or parameters
+that receive gradients early despite being registered late, one late
+gradient holds a whole bucket of ready gradients hostage. Unused
+parameters are the sharper failure: a parameter that takes no part in
+the loss on some rank in some step never produces a gradient there,
+so with unused parameter detection off its bucket waits for a ready
+signal that never arrives and the step hangs, and with detection on
+it is marked ready only after a graph traversal, usually late.
+
+`DdpBucketPlanner` replays four bucket policies over declared
+parameters: registration order, size in bytes, dtype, and the time
+each gradient becomes ready on each rank, with `None` where a
+parameter is unused. Reverse registration is the usual initial
+layout, ready order groups gradients by when they become ready on
+the slowest rank, single bucket removes the byte cap, and per
+parameter gives every gradient its own collective. Buckets never mix
+dtypes, a parameter larger than the cap gets a bucket of its own,
+and frozen parameters are excluded. Plans report bucket membership
+and bytes, per rank and collective ready times, blocked buckets,
+unused parameters, and a communication schedule with collectives
+serialized on one stream in collective ready order, each costing a
+fixed latency plus a ring allreduce byte term. Exposed time is how
+long communication runs past the end of backward. A
+`DdpBucketContract` bounds exposed time, bucket count, blocked
+buckets, total communication time, and overlap fraction, names every
+broken bound, and policy choice picks the passing policy with the
+lowest exposed time, returning none when nothing passes.
+`audit_bucket_launches` grades recorded launches against the
+declared parameters and a stated policy: every bucket that can
+become ready on a rank launches exactly once there with the declared
+byte count, no launch precedes the moment every gradient in the
+bucket is ready on that rank, a bucket blocked by an unused
+parameter does not launch, sequence numbers are a gap free order,
+and the launch order agrees across ranks, because collectives
+issued in different orders can match the wrong partners. Findings
+are structured, and records under a caller stated minimum read
+`unknown` rather than passing by vacuity.
+
+In the seeded eval below, interleaved branches made reverse
+registration pairing expensive: mean exposed communication was
+0.0609 seconds against 0.0097 for ready order buckets, while uniform
+layers, where reverse registration already matches ready order, tied
+at 0.0038. One large embedding with a late gradient exposed 0.0506
+seconds under every policy and nothing passed the contract, because
+no layout can start a collective before its gradient exists. An
+unused branch with detection on still exposed 0.0176 seconds and
+nothing passed, since unused parameters are marked ready at the end
+of backward. Seeded fault injection failed every injected fault in
+every scenario and named the expected kind each time, 10 fault kinds
+covering duplicate, missing, premature, and blocked bucket
+launches, duplicate sequence numbers, sequence gaps, launch order
+mismatch across ranks, unknown rank and bucket, and wrong byte
+counts, with clean records passing. The limits are plain: declared
+ready times, not a real backward pass, unused marking at one
+declared time, and one serialized communication stream with a ring
+byte term, no topology, hierarchical allreduce, compression, or
+contention. Read the numbers as a layout gate and an audit check,
+not a training measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3766,6 +3838,60 @@ not an observation from a training cluster, and detection means the
 audit named the finding in a trace that recorded the fault. Nothing
 ran on a GPU, and the module says so.
 
+## Evaluation: data parallel gradient bucket contracts
+
+`eval/run_ddp_buckets_eval.py` replays each seeded family under all
+four policies: uniform layers whose gradients become ready in
+reverse registration order, two interleaved branches where the large
+parameters are ready early and the small ones late, many small
+parameters whose gradients bunch near the end of backward, a
+conditional branch unused on some ranks with detection on, and one
+large embedding whose gradient arrives late, 10 scenarios per family
+at seed 42 on 4 ranks with an 8 MiB bucket cap, 2 GB/s declared
+bandwidth, and 100 microseconds of latency per collective. Shapes
+are scenario inputs, not measurements from a training run. The
+contract bounds exposed communication at 0.010 seconds, blocked
+buckets at zero, and bucket count at 20. A second seeded pass
+injects one named fault at a time into clean recorded bucket
+launches.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Exposed reverse | Exposed ready | Exposed single | Exposed per param | Buckets ready | Chosen ready | Chosen none |
+|---|---|---|---|---|---|---|---|
+| uniform_layers | 0.0038 | 0.0038 | 0.0736 | 0.0029 | 15.1 | 0.0000 | 0.0000 |
+| skewed_ready | 0.0609 | 0.0097 | 0.0756 | 0.0061 | 15.0 | 0.6000 | 0.4000 |
+| many_small | 0.0034 | 0.0034 | 0.0034 | 0.0036 | 1.0 | 0.0000 | 0.0000 |
+| unused_branch | 0.0176 | 0.0176 | 0.0750 | 0.0164 | 16.0 | 0.0000 | 1.0000 |
+| large_embedding | 0.0506 | 0.0506 | 0.1204 | 0.0506 | 15.5 | 0.0000 | 1.0000 |
+
+Seeded fault injection, fraction of traces the audit failed and
+fraction naming the expected kind: clean 0.0000 failed, and
+duplicate launch, duplicate sequence, launched blocked bucket,
+missing launch, order mismatch, premature launch, sequence gap,
+unknown bucket, unknown rank, and wrong bytes each 1.0000 failed
+and 1.0000 naming the expected kind.
+
+Read the skewed row first. When large early gradients are paired
+with small late ones, reverse registration buckets cannot launch
+until backward is nearly done and exposed communication reaches
+0.0609 seconds, close to the single bucket figure, while ready
+order grouping cuts it to 0.0097. The uniform row is the control:
+reverse registration already matches ready order there and the two
+policies tie, so the rebuild only pays when the approximation is
+wrong. Many small parameters show the other end of the trade, where
+120 per parameter collectives expose slightly more than one bucket
+once latency is charged, and the bucket count bound excludes them
+anyway. The unused branch and large embedding rows chose nothing in
+every scenario: detection unblocks the step but marks unused
+parameters ready at the end of backward, and no layout starts the
+embedding collective before its gradient exists, so both need a
+model or schedule change rather than a bucket rule. Fault injection
+is synthetic corruption of the record, not an observation from a
+cluster, and detection means the audit named the finding in a trace
+that recorded the fault. Nothing ran on a GPU, and the module says
+so.
+
 ## Project layout
 
 ```
@@ -3844,6 +3970,11 @@ agent_loop_runtime/
                   weight distortion, total weight drift,
                   scaler growth and backoff, recorded
                   optimizer step audit
+  ddp_buckets.py  data parallel gradient bucket
+                  contracts, reverse registration and
+                  ready order layouts, unused parameter
+                  blocking, exposed communication,
+                  recorded bucket launch audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3891,6 +4022,9 @@ agent_loop_runtime/
   grad_accum_eval.py
                   seeded gradient accumulation and loss
                   scale eval
+  ddp_buckets_eval.py
+                  seeded data parallel gradient bucket
+                  eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3943,11 +4077,23 @@ eval/run_expert_parallel_eval.py
 examples/run_expert_parallel_example.py
 eval/run_grad_accum_eval.py
 examples/run_grad_accum_example.py
+eval/run_ddp_buckets_eval.py
+examples/run_ddp_buckets_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Data parallel bucket planning is accounting over
+  declared parameter sizes and gradient ready times, not
+  a training measurement. A parameter never declared
+  cannot be caught, unused parameters are marked ready
+  at one declared time when detection is on, and
+  communication is one serialized stream with a ring
+  byte term and a fixed latency, with no topology,
+  hierarchical allreduce, compression, or contention.
+  Synchronization suppression during accumulation and
+  sharded optimizer state are out of scope.
 - Gradient accumulation planning is accounting over declared
   microbatch summaries, not a training measurement. A
   microbatch never declared cannot be caught, token

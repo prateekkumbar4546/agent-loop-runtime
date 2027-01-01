@@ -271,6 +271,20 @@ from .expert_parallel import (
     TokenRoute,
     audit_all_to_all,
 )
+from .ddp_buckets import (
+    DDP_BUCKET_POLICIES,
+    DDP_FINDING_KINDS,
+    BucketLaunchRecord,
+    DdpBucketAudit,
+    DdpBucketContract,
+    DdpBucketPlanner,
+    DdpBucketReport,
+    DdpBucketRequest,
+    DdpFinding,
+    DdpParameter,
+    DdpPolicyChoice,
+    audit_bucket_launches,
+)
 from .grad_accum import (
     GRAD_ACCUM_POLICIES,
     GRAD_FINDING_KINDS,
@@ -291,7 +305,7 @@ from .grad_accum import (
 )
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.28.0"
+__version__ = "0.29.0"
 
 __all__ = [
     "Action",
@@ -528,6 +542,18 @@ __all__ = [
     "PlannedSlot",
     "TokenRoute",
     "audit_all_to_all",
+    "DDP_BUCKET_POLICIES",
+    "DDP_FINDING_KINDS",
+    "BucketLaunchRecord",
+    "DdpBucketAudit",
+    "DdpBucketContract",
+    "DdpBucketPlanner",
+    "DdpBucketReport",
+    "DdpBucketRequest",
+    "DdpFinding",
+    "DdpParameter",
+    "DdpPolicyChoice",
+    "audit_bucket_launches",
     "GRAD_ACCUM_POLICIES",
     "GRAD_FINDING_KINDS",
     "DeclaredStep",
