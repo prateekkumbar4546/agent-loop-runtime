@@ -303,9 +303,26 @@ from .grad_accum import (
     audit_grad_steps,
     simulate_scaler,
 )
+from .fsdp_shard import (
+    FSDP_FINDING_KINDS,
+    FSDP_PHASES,
+    FSDP_POLICIES,
+    FsdpAudit,
+    FsdpContract,
+    FsdpEventRecord,
+    FsdpFinding,
+    FsdpPlan,
+    FsdpPlanner,
+    FsdpPolicyChoice,
+    FsdpReport,
+    FsdpRequest,
+    FsdpUnit,
+    PlannedFsdpUnit,
+    audit_fsdp_events,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 
 __all__ = [
     "Action",
@@ -570,4 +587,19 @@ __all__ = [
     "ScalerStep",
     "audit_grad_steps",
     "simulate_scaler",
+    "FSDP_FINDING_KINDS",
+    "FSDP_PHASES",
+    "FSDP_POLICIES",
+    "FsdpAudit",
+    "FsdpContract",
+    "FsdpEventRecord",
+    "FsdpFinding",
+    "FsdpPlan",
+    "FsdpPlanner",
+    "FsdpPolicyChoice",
+    "FsdpReport",
+    "FsdpRequest",
+    "FsdpUnit",
+    "PlannedFsdpUnit",
+    "audit_fsdp_events",
 ]

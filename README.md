@@ -23,6 +23,8 @@ contracts, KV cache tiered offloading contracts,
 pipeline parallel microbatch schedule contracts,
 expert parallel all to all routing contracts,
 data parallel gradient bucket contracts,
+fully sharded data parallel contracts with gathered
+buffer and prefetch accounting,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -100,6 +102,8 @@ python3 eval/run_grad_accum_eval.py
 python3 examples/run_grad_accum_example.py
 python3 eval/run_ddp_buckets_eval.py
 python3 examples/run_ddp_buckets_example.py
+python3 eval/run_fsdp_shard_eval.py
+python3 examples/run_fsdp_shard_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2557,6 +2561,80 @@ byte term, no topology, hierarchical allreduce, compression, or
 contention. Read the numbers as a layout gate and an audit check,
 not a training measurement.
 
+## Fully sharded data parallel contracts
+
+Sharding trades memory for communication. Replicating parameters,
+gradients, and optimizer state on every rank costs no parameter
+communication, but the replicated state is usually the largest
+resident term in training. Sharding gradients and optimizer state
+removes two of the three terms and replaces a gradient allreduce
+with a reduce-scatter. Sharding parameters as well removes the last
+replicated term, but then every unit must be all-gathered back to
+full size before its forward compute, and again before its backward
+compute when the gathered copy is freed after forward. A gather that
+finishes after the compute that needs it is exposed time on the
+step, and a prefetched gather is resident memory, so prefetch depth
+moves cost between the clock and the memory peak rather than
+removing it. Hybrid sharding shards inside a group and replicates
+across groups, which caps the saving at the group size.
+
+`FsdpPlanner` replays four layouts over declared units: element
+count, forward and backward compute times, bytes per element for
+parameters, gradients, and optimizer state, saved activation bytes,
+and whether the unit trains. No shard replicates everything,
+shard grad op shards gradients and optimizer state, full shard
+shards all three across every rank, and hybrid shard shards inside
+a declared group with a replica allreduce after the reduce-scatter.
+Shard sizes round up and padding is reported. Plans report
+persistent bytes per rank split by shard kind, the transient
+gathered buffer peak under the declared prefetch depth and reshard
+setting, saved activation peak, total peak, memory saved against
+the replicated plan, moved bytes and collective count, and a
+serialized communication schedule beside the compute stream with
+step time, exposed communication, and overlap. An `FsdpContract`
+bounds peak bytes, exposed time, step time, moved bytes, and
+overlap fraction, names every broken bound, and policy choice picks
+the passing layout with the lowest step time, returning none when
+none pass: a memory cap forces sharding, then speed decides among
+the layouts that fit. `audit_fsdp_events` grades recorded
+collective completions against the declared units and a stated
+policy: every expected collective completes exactly once per rank
+with the declared moved byte count, a gather completes no later
+than the start of the compute that needs the full parameters,
+gradient communication does not complete before the backward
+compute that produces it ends, a hybrid replica allreduce does not
+complete before the reduce-scatter that produced its shard, a
+backward gather under a no reshard setting is an unexpected phase,
+sequence numbers are a gap free order, and the collective order
+agrees across ranks, because collectives issued in different orders
+can match the wrong partners. Findings are structured, and records
+under a caller stated minimum read `unknown` rather than passing by
+vacuity.
+
+In the seeded eval below, uniform layers fit only under full
+sharding: peak fell from 3167.1 MB replicated to 515.9 MB, and the
+step cost of that saving was small because compute hid most
+gathers, 0.2925 seconds against 0.2897 for the fastest layout that
+did not fit. Compute light layers chose nothing in every scenario,
+because full shard exposed 0.0665 seconds of gather time that the
+declared compute could not hide. Parameter heavy units with a
+small optimizer state chose hybrid sharding in every scenario:
+replicated parameters kept shard grad op above the cap, hybrid fit
+at 580.3 MB, and it beat full shard on step time. One large
+embedding chose nothing, because its gathered buffer alone pushed
+the full shard peak to 1037.8 MB. Seeded fault injection failed
+every injected fault in every scenario and named the expected kind
+each time, 12 fault kinds covering duplicate, missing, late gather,
+premature gradient communication, out of order phase, unexpected
+phase, duplicate sequence, sequence gap, order mismatch, unknown
+rank and unit, and wrong byte counts, with clean records passing.
+The limits are plain: declared unit sizes and compute times, not a
+real model, one serialized communication stream with a ring byte
+term and no topology, so hybrid sharding gets no faster intra
+group link unless the caller declares it, and a gathered buffer
+model with no allocator reuse or fragmentation. Read the numbers
+as a layout gate and an audit check, not a training measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3892,6 +3970,58 @@ cluster, and detection means the audit named the finding in a trace
 that recorded the fault. Nothing ran on a GPU, and the module says
 so.
 
+## Evaluation: fully sharded data parallel contracts
+
+`eval/run_fsdp_shard_eval.py` replays each seeded family under all
+four layouts: uniform layers with enough compute to hide gathers,
+compute light layers where gathers cannot hide, many small units
+where per collective latency dominates, one large embedding whose
+gathered buffer spikes the transient peak, and parameter heavy
+units with a small declared optimizer state, 10 scenarios per
+family at seed 42 on 8 ranks with a hybrid group of 4, 10 GB/s
+declared bandwidth, 20 microseconds of latency per collective
+(50 for many small units), prefetch depth 1, and resharding after
+forward. Shapes are scenario inputs, not measurements from a
+training run. The contract bounds peak bytes per rank at 600 MiB
+and exposed communication at 0.010 seconds. A second seeded pass
+injects one named fault at a time into clean recorded collective
+completions.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Peak full MB | Step no shard | Step shard grad op | Step full | Step hybrid | Exposed full | Chosen full | Chosen hybrid | Chosen none |
+|---|---|---|---|---|---|---|---|---|---|
+| uniform_layers | 515.9 | 0.2911 | 0.2897 | 0.2925 | 0.2923 | 0.0043 | 1.0000 | 0.0000 | 0.0000 |
+| compute_light | 516.2 | 0.0806 | 0.0470 | 0.1026 | 0.0983 | 0.0665 | 0.0000 | 0.0000 | 1.0000 |
+| many_small_units | 80.7 | 0.1202 | 0.1201 | 0.1203 | 0.1204 | 0.0003 | 0.0000 | 0.0000 | 0.0000 |
+| large_embedding | 1037.8 | 0.2451 | 0.2093 | 0.2759 | 0.2708 | 0.1024 | 0.0000 | 0.0000 | 1.0000 |
+| param_heavy | 364.2 | 0.2916 | 0.2895 | 0.2937 | 0.2934 | 0.0063 | 0.0000 | 1.0000 | 0.0000 |
+
+Seeded fault injection, fraction of traces the audit failed and
+fraction naming the expected kind: clean 0.0000 failed, and
+duplicate event, duplicate sequence, late gather, missing event,
+order mismatch, out of order phase, premature gradient
+communication, sequence gap, unexpected phase, unknown rank,
+unknown unit, and wrong bytes each 1.0000 failed and 1.0000 naming
+the expected kind.
+
+Read the uniform and compute light rows together. The same units
+fit only under full sharding in both, but uniform compute hides
+the gathers and the step penalty over the fastest layout is under
+one percent, while compute light layers expose 0.0665 seconds and
+nothing passes: sharding is a memory decision only when compute
+per gathered byte is high enough to hide the gather. Many small
+units chose shard grad op in every scenario, because it fits the
+cap without paying two gathers per unit. Parameter heavy units
+chose hybrid in every scenario, the one shape where replicated
+parameters are the binding term and a group of 4 already fits.
+The large embedding row chose nothing: one unit that large needs
+its own layout decision, such as keeping it replicated or split,
+rather than a global rule. Fault injection is synthetic corruption
+of the record, not an observation from a cluster, and detection
+means the audit named the finding in a trace that recorded the
+fault. Nothing ran on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -3975,6 +4105,13 @@ agent_loop_runtime/
                   ready order layouts, unused parameter
                   blocking, exposed communication,
                   recorded bucket launch audit
+  fsdp_shard.py   fully sharded data parallel
+                  contracts, replicated, gradient and
+                  optimizer sharded, full shard, and
+                  hybrid shard layouts, gathered
+                  buffer transient and prefetch depth
+                  accounting, reshard tradeoffs,
+                  recorded collective audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -4024,6 +4161,9 @@ agent_loop_runtime/
                   scale eval
   ddp_buckets_eval.py
                   seeded data parallel gradient bucket
+                  eval
+  fsdp_shard_eval.py
+                  seeded fully sharded data parallel
                   eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
@@ -4079,11 +4219,25 @@ eval/run_grad_accum_eval.py
 examples/run_grad_accum_example.py
 eval/run_ddp_buckets_eval.py
 examples/run_ddp_buckets_example.py
+eval/run_fsdp_shard_eval.py
+examples/run_fsdp_shard_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Fully sharded data parallel planning is accounting over
+  declared unit sizes and compute times, not a training
+  measurement. A unit never declared cannot be caught,
+  communication is one serialized stream with a ring byte
+  term and a fixed latency, with no topology, so hybrid
+  sharding gets no faster intra group link unless the
+  caller declares one bandwidth for the whole plan, and
+  the gathered buffer model has no allocator reuse or
+  fragmentation. Activation checkpointing, offloaded
+  optimizer state, synchronization suppression during
+  accumulation, and uneven inputs across ranks are out
+  of scope.
 - Data parallel bucket planning is accounting over
   declared parameter sizes and gradient ready times, not
   a training measurement. A parameter never declared

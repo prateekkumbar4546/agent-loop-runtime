@@ -1,5 +1,94 @@
 # Changelog
 
+## 0.30.0 - 2027-01-01
+
+Fully sharded data parallel contracts. Replicating
+parameters, gradients, and optimizer state costs no
+parameter communication but is usually the largest
+resident term in training. Sharding gradients and
+optimizer state removes two of the three terms and
+replaces a gradient allreduce with a reduce-scatter.
+Sharding parameters as well removes the last
+replicated term, but every unit must then be
+all-gathered before its forward compute, and again
+before backward when the gathered copy is freed after
+forward. A gather that finishes after the compute that
+needs it is exposed step time, and a prefetched gather
+is resident memory, so prefetch depth moves cost
+between the clock and the memory peak. Hybrid sharding
+shards inside a group and replicates across groups,
+capping the saving at the group size.
+
+- New `FsdpUnit`, `FsdpRequest`, `FsdpPlanner`,
+  `FsdpPlan`, `PlannedFsdpUnit`, `FsdpContract`,
+  `FsdpReport`, `FsdpPolicyChoice`, `FsdpEventRecord`,
+  `FsdpFinding`, `FsdpAudit`, and `audit_fsdp_events`
+  in `fsdp_shard.py`, pure Python accounting and audit
+  with no model, tensors, GPU, or collective library.
+  Callers declare units in forward order with element
+  count, forward and backward compute times, bytes per
+  element for parameters, gradients, and optimizer
+  state, saved activation bytes, and whether the unit
+  trains, plus world size, hybrid group size, bandwidth,
+  per collective latency, prefetch depth, and the
+  reshard after forward setting. Four layouts replay
+  the same units: no shard, shard grad op, full shard,
+  and hybrid shard with a replica allreduce after the
+  reduce-scatter. Shard sizes round up and padding is
+  reported, frozen units carry no gradient or optimizer
+  shard, and plans report persistent bytes split by
+  shard kind, transient gathered buffer peak under the
+  declared prefetch depth and reshard setting, saved
+  activation peak, total peak per rank, memory saved
+  against the replicated plan, moved bytes, collective
+  count, and a serialized communication schedule beside
+  the compute stream with step time, exposed
+  communication, and overlap. Contracts bound peak
+  bytes, exposed time, step time, moved bytes, and
+  overlap fraction, name every broken bound, and reject
+  an empty contract, and policy choice picks the
+  passing layout with the lowest step time, returning
+  none when nothing passes. The audit grades recorded
+  collective completions against the declared units and
+  a stated layout: one completion per expected
+  collective per rank with the declared moved byte
+  count, no gather completing after the compute that
+  needs it starts, no gradient communication completing
+  before its backward compute ends, no hybrid replica
+  allreduce completing before the reduce-scatter that
+  produced its shard, no backward gather under a no
+  reshard setting, gap free sequence numbers, and
+  collective order agreement across ranks, with thin
+  evidence reading unknown. Limits stated in the
+  module: declared unit sizes and compute times rather
+  than a real model, one serialized communication
+  stream with no topology or contention, a gathered
+  buffer model with no allocator reuse or
+  fragmentation, and no activation checkpointing,
+  offloaded optimizer state, or synchronization
+  suppression during accumulation.
+- New example, `examples/run_fsdp_shard_example.py`,
+  and seeded eval, `eval/run_fsdp_shard_eval.py`
+  (seed 42, 10 scenarios per family): uniform layers
+  fit a 600 MiB cap only under full sharding, peak
+  515.9 MB against 3167.1 MB replicated, at a step of
+  0.2925 seconds against 0.2897 for the fastest layout
+  that did not fit, compute light layers exposed
+  0.0665 seconds under full sharding with nothing
+  passing, many small units chose shard grad op in
+  every scenario, parameter heavy units chose hybrid
+  sharding in every scenario at a 580.3 MB peak, and
+  one large embedding pushed the full shard peak to
+  1037.8 MB with nothing passing. Seeded fault
+  injection failed every injected fault in every
+  scenario and named the expected kind each time, 12
+  fault kinds covering duplicate, missing, late gather,
+  premature gradient communication, out of order phase,
+  unexpected phase, duplicate sequence, sequence gap,
+  order mismatch, unknown rank and unit, and wrong
+  byte counts, with clean records passing. 35 new
+  tests, 1049 total.
+
 ## 0.29.0 - 2027-01-01
 
 Data parallel gradient bucket contracts. A bucket
