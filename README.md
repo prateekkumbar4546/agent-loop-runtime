@@ -21,6 +21,7 @@ replay guard contracts, mixture of experts routing and
 capacity contracts, tensor parallel KV shard consistency
 contracts, KV cache tiered offloading contracts,
 pipeline parallel microbatch schedule contracts,
+expert parallel all to all routing contracts,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -92,6 +93,8 @@ python3 eval/run_kv_offload_eval.py
 python3 examples/run_kv_offload_example.py
 python3 eval/run_pipeline_schedule_eval.py
 python3 examples/run_pipeline_schedule_example.py
+python3 eval/run_expert_parallel_eval.py
+python3 examples/run_expert_parallel_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2359,6 +2362,64 @@ list scheduler rather than a search for an optimal schedule, and
 interleaved or zero bubble variants are out of scope. Read the numbers
 as a schedule gate and an audit check, not a training measurement.
 
+## Expert parallel all to all routing contracts
+
+Expert parallelism places each mixture of experts expert on one rank
+and moves tokens to the experts the router chose, so every layer runs
+two all to all exchanges: dispatch sends each token slot to the rank
+holding the chosen expert, and combine sends the expert output back
+home. The exchange is where quiet corruption lives. Send counts that
+do not match the receive counts peers declare hang a real collective
+or read a buffer nobody wrote, a token dispatched twice is computed
+and combined twice, a token never combined loses its expert output
+silently, and the capacity cap that keeps one hot expert from setting
+the step time converts overload into dropped tokens that must be
+counted, never silent.
+
+`ExpertParallelPlanner` replays three policies over a declared
+snapshot: ranks, experts, expert placement, one route per token with
+its home rank and chosen experts, a capacity factor, and slot bytes.
+Unbounded dispatch drops nothing and lets the hottest rank set the
+exchange, capacity drop admits slots in token order up to the per
+expert cap and counts the overflow, and capacity reroute moves an
+overflow slot to the least loaded expert with room that the token did
+not already choose, counted apart from drops. Plans report dispatched,
+dropped, and rerouted slots, unserved and partial tokens, per expert
+and per rank load and imbalance, the send count matrix between rank
+pairs, local and remote slots, dispatch and combine bytes, and padded
+slots. An `ExpertParallelContract` bounds dropped fraction, unserved
+tokens, expert and rank imbalance, and remote fraction, names every
+broken bound, and policy choice picks the passing policy with the
+fewest dropped slots, returning none when nothing passes.
+`audit_all_to_all` grades recorded dispatch, combine, and drop records
+against the plan the stated policy should have produced: every
+dispatched slot combines exactly once back home, every dropped slot
+carries an explicit drop record, nothing dispatches or combines
+twice, records name known tokens, experts, and ranks with the source
+and destination placement implies, capacity holds, and declared send
+and receive count matrices agree per rank pair and with the records.
+Findings are structured, and records under a caller stated minimum
+read `unknown` rather than passing by vacuity.
+
+In the seeded eval below, one hot expert dropped 0.3512 of slots under
+the cap while rerouting dropped none and held rank imbalance at
+1.0570 against 2.1750 unbounded, and routing concentrated on one rank
+dropped 0.3988 under the cap with rerouting again at zero. Tight
+capacity at a 0.75 factor dropped about a quarter of slots under both
+capacity policies, because rerouting cannot create capacity that does
+not exist, and unbounded dispatch was chosen there. Seeded fault
+injection failed every injected fault in every scenario and named the
+expected kind each time, 16 fault kinds covering capacity, duplicate,
+missing, and unexpected dispatch and combine, silent and false drops,
+send and receive asymmetry, unknown token, expert, and rank, and wrong
+source and destination, with clean records passing. The limits are
+plain: this grades a declared snapshot, not a live collective, bytes
+are one declared figure per slot with no bandwidth, latency, topology,
+or overlap model, rerouting counts substitute expert slots without
+claiming equivalence, and expert replication and shared experts are
+out of scope. Read the numbers as a traffic gate and an audit check,
+not a serving measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -3552,6 +3613,50 @@ observation from a training cluster, and detection means the audit
 named the finding in a trace that recorded the fault. Nothing ran on
 a GPU, and the module says so.
 
+## Evaluation: expert parallel all to all contracts
+
+`eval/run_expert_parallel_eval.py` replays each seeded family under all
+three policies: balanced routing, one hot expert taking 60 percent of
+first choices, routing concentrated on the experts of one rank, a tight
+0.75 capacity factor under balanced routing, and a wider 8 rank, 64
+expert shape, 10 scenarios per family at seed 42 with two chosen
+experts per token and home ranks rotating evenly. Shapes are scenario
+inputs, not measurements from a serving run. Slot bytes are 4 KiB. The
+contract bounds dropped fraction at 0.10 and rank imbalance at 1.60. A
+second seeded pass injects one named fault at a time into clean
+dispatch, combine, and drop records from a hot expert snapshot.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Ranks | Experts | Dropped drop | Dropped reroute | Rank imbalance unbounded | Rank imbalance drop | Rank imbalance reroute | Remote reroute | Chosen reroute | Chosen none |
+|---|---|---|---|---|---|---|---|---|---|---|
+| balanced | 4 | 16 | 0.0066 | 0.0000 | 1.1000 | 1.0773 | 1.0781 | 0.7471 | 0.7000 | 0.0000 |
+| hot_expert | 4 | 16 | 0.3512 | 0.0000 | 2.1750 | 0.7703 | 1.0570 | 0.7516 | 1.0000 | 0.0000 |
+| hot_rank | 4 | 16 | 0.3988 | 0.0000 | 2.8453 | 1.2500 | 1.2500 | 0.7434 | 1.0000 | 0.0000 |
+| tight_capacity | 4 | 16 | 0.2527 | 0.2500 | 1.0789 | 0.7500 | 0.7500 | 0.7552 | 0.0000 | 0.0000 |
+| wide | 8 | 64 | 0.0221 | 0.0000 | 1.1328 | 1.0820 | 1.0906 | 0.8706 | 0.9000 | 0.0000 |
+
+Seeded fault injection, fraction of traces the audit failed and
+fraction naming the expected kind: clean 0.0000 failed, and capacity
+exceeded, duplicate combine, duplicate dispatch, duplicate drop, false
+drop, missing combine, missing dispatch, send receive asymmetry,
+silent drop, unexpected combine, unexpected dispatch, unknown expert,
+unknown rank, unknown token, wrong destination, and wrong source each
+1.0000 failed and 1.0000 naming the expected kind.
+
+Read the tight capacity row first. At a 0.75 capacity factor the total
+expert buffer holds three quarters of the desired slots, so both
+capacity policies drop about a quarter of slots and rerouting buys
+nothing: the fix is capacity or fewer slots, not a smarter overflow
+rule, and unbounded dispatch was chosen in every scenario because its
+rank imbalance stayed inside the bound. Where capacity exists but
+routing concentrates, the hot expert and hot rank rows, rerouting held
+drops at zero and rank imbalance near or under the cap while dropping
+lost a third or more of slots. Fault injection is synthetic corruption
+of the record, not an observation from a cluster, and detection means
+the audit named the finding in a trace that recorded the fault.
+Nothing ran on a GPU, and the module says so.
+
 ## Project layout
 
 ```
@@ -3620,6 +3725,11 @@ agent_loop_runtime/
                   contracts, GPipe and 1F1B planning,
                   bubble and peak activation accounting,
                   recorded trace audit
+  expert_parallel.py
+                  expert parallel all to all routing
+                  contracts, capacity dropping and
+                  rerouting, send and receive symmetry,
+                  dispatch and combine audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -3662,6 +3772,8 @@ agent_loop_runtime/
                   seeded KV cache tiered offloading eval
   pipeline_schedule_eval.py
                   seeded pipeline schedule eval
+  expert_parallel_eval.py
+                  seeded expert parallel all to all eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -3710,11 +3822,22 @@ eval/run_kv_offload_eval.py
 examples/run_kv_offload_example.py
 eval/run_pipeline_schedule_eval.py
 examples/run_pipeline_schedule_example.py
+eval/run_expert_parallel_eval.py
+examples/run_expert_parallel_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Expert parallel planning is accounting over a declared
+  route snapshot, not a live collective. A route never
+  declared cannot be caught, bytes are one declared figure
+  per slot with no bandwidth, latency, topology, message
+  coalescing, or compute overlap model, rerouting counts
+  substitute expert slots without claiming the substitute
+  computes anything equivalent, and expert replication,
+  shared experts, and sequence parallel token sharding are
+  out of scope.
 - Pipeline schedule planning is accounting under declared
   task seconds, not a training measurement. There is no
   communication time between stages, no kernel launch or

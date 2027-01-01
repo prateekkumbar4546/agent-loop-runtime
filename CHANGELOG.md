@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.27.0 - 2026-12-31
+
+Expert parallel all to all routing contracts. Expert
+parallelism places each expert on one rank and moves
+tokens to the experts the router chose, so every layer
+runs two all to all exchanges, dispatch out and combine
+back. Send counts that do not match the receive counts
+peers declare hang a real collective or read a buffer
+nobody wrote, a token dispatched twice is computed and
+combined twice, a token never combined loses its expert
+output silently, and the capacity cap that keeps one hot
+expert from setting the step time converts overload into
+dropped tokens that must be counted, never silent.
+
+- New `TokenRoute`, `ExpertParallelRequest`,
+  `PlannedSlot`, `ExpertParallelPlanner`,
+  `ExpertParallelPlan`, `ExpertParallelContract`,
+  `ExpertParallelReport`, `ExpertParallelPolicyChoice`,
+  `AllToAllRecord`, `ExpertParallelFinding`,
+  `ExpertParallelAudit`, and `audit_all_to_all` in
+  `expert_parallel.py`, pure Python accounting and audit
+  with no model, GPU, or network. Callers declare ranks,
+  experts, expert placement, one route per token with its
+  home rank and chosen experts, a capacity factor, and
+  slot bytes. Three policies replay the same routes:
+  unbounded dispatch, capacity drop in token order, and
+  capacity reroute to the least loaded expert with room
+  that the token did not already choose. Plans report
+  dispatched, dropped, and rerouted slots, unserved and
+  partial tokens, per expert and per rank load and
+  imbalance, the send count matrix between rank pairs,
+  local and remote slots, dispatch and combine bytes,
+  and padded slots. Contracts bound dropped fraction,
+  unserved tokens, expert and rank imbalance, and remote
+  fraction, name every broken bound, reject an empty
+  contract, and policy choice picks the passing policy
+  with the fewest dropped slots, returning none when
+  nothing passes. The audit grades recorded dispatch,
+  combine, and drop records against the plan the stated
+  policy should have produced: exactly one combine per
+  dispatched slot back home, an explicit drop record per
+  dropped slot, no duplicate or unexpected dispatch or
+  combine, known tokens, experts, and ranks with the
+  source and destination placement implies, capacity
+  under a capacity policy, and declared send and receive
+  count matrices agreeing per rank pair and with the
+  records, with thin evidence reading unknown. Limits
+  stated in the module: a declared route snapshot, not a
+  live collective, one declared byte figure per slot
+  with no bandwidth, latency, topology, or overlap
+  model, rerouted slots counted without claiming the
+  substitute expert is equivalent, and no expert
+  replication, shared experts, or sequence parallel
+  token sharding.
+- New example, `examples/run_expert_parallel_example.py`,
+  and seeded eval, `eval/run_expert_parallel_eval.py`
+  (seed 42, 10 scenarios per family): one hot expert
+  dropped 0.3512 of slots under the cap while rerouting
+  dropped none at rank imbalance 1.0570 against 2.1750
+  unbounded, routing concentrated on one rank dropped
+  0.3988 under the cap with rerouting at zero, and tight
+  capacity at a 0.75 factor dropped about a quarter of
+  slots under both capacity policies, so unbounded
+  dispatch was chosen there. Seeded fault injection
+  failed every injected fault in every scenario and
+  named the expected kind each time, 16 fault kinds
+  covering capacity, duplicate, missing, and unexpected
+  dispatch and combine, silent and false drops, send and
+  receive asymmetry, unknown token, expert, and rank,
+  and wrong source and destination, with clean records
+  passing. 49 new tests, 941 total.
+
 ## 0.26.0 - 2026-12-31
 
 Pipeline parallel microbatch schedule contracts.

@@ -254,9 +254,26 @@ from .pipeline_schedule import (
     ScheduledTask,
     audit_pipeline_trace,
 )
+from .expert_parallel import (
+    EP_FINDING_KINDS,
+    EXPERT_PARALLEL_POLICIES,
+    RECORD_PHASES,
+    AllToAllRecord,
+    ExpertParallelAudit,
+    ExpertParallelContract,
+    ExpertParallelFinding,
+    ExpertParallelPlan,
+    ExpertParallelPlanner,
+    ExpertParallelPolicyChoice,
+    ExpertParallelReport,
+    ExpertParallelRequest,
+    PlannedSlot,
+    TokenRoute,
+    audit_all_to_all,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.26.0"
+__version__ = "0.27.0"
 
 __all__ = [
     "Action",
@@ -478,4 +495,19 @@ __all__ = [
     "PipelineRequest",
     "ScheduledTask",
     "audit_pipeline_trace",
+    "EP_FINDING_KINDS",
+    "EXPERT_PARALLEL_POLICIES",
+    "RECORD_PHASES",
+    "AllToAllRecord",
+    "ExpertParallelAudit",
+    "ExpertParallelContract",
+    "ExpertParallelFinding",
+    "ExpertParallelPlan",
+    "ExpertParallelPlanner",
+    "ExpertParallelPolicyChoice",
+    "ExpertParallelReport",
+    "ExpertParallelRequest",
+    "PlannedSlot",
+    "TokenRoute",
+    "audit_all_to_all",
 ]
