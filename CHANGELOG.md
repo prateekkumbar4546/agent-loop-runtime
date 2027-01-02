@@ -1,5 +1,88 @@
 # Changelog
 
+## 0.34.0 - 2027-01-02
+
+Sequence packing contracts. Packing decides what a
+training step contains, and the common mistakes are
+silent: documents concatenated under a plain causal
+mask train as continuations of each other, position ids
+that do not restart hand a document offsets from the
+middle of a sequence it never started, padding that
+keeps its labels trains the model to predict pad, a
+dropped separator merges two texts, and a long document
+truncated to fit looks like a document that was always
+that length. The cheapest packer by padding is usually
+the one that splits and contaminates the most, so
+padding alone cannot grade a policy.
+
+- New `PackDocument`, `SequencePackingRequest`,
+  `SequencePackingPlanner`, `SequencePackingPlan`,
+  `SequencePackingContract`, `SequencePackingReport`,
+  `SequencePackingPolicyChoice`, `PlannedPackSegment`,
+  `PlannedPackedSequence`, `PackedSegmentRecord`,
+  `PackedSequenceRecord`, `SequencePackingFinding`,
+  `SequencePackingAudit`, and
+  `audit_packed_sequences` in `sequence_packing.py`,
+  pure Python accounting and audit with no tokenizer,
+  model, or attention kernel. Callers declare documents
+  by id and token length, the sequence length, separator
+  tokens after each completed document, and whether
+  documents may split. Six policies replay the same
+  declaration: one per sequence, next fit, first fit,
+  best fit, first fit decreasing, and concatenate
+  split. A separator sits in the sequence that ends a
+  document and never follows a split continuation, and
+  an oversize document is split into full sequence
+  chunks when splitting is allowed and rejected at
+  declaration time when it is not. Plans report
+  sequences against the capacity lower bound, padding
+  fraction and utilization, split documents, tokens
+  after a different document that would attend across
+  the boundary under a plain causal mask, reading and
+  placement order against the declared order, peak open
+  sequences, mean open sequences examined per placement,
+  and packed sequences with segment offsets. Contracts
+  bound padding, utilization, sequences, excess over
+  the lower bound, split documents, contaminated
+  fraction, peak open sequences, and mean probes, can
+  require declared reading or placement order, name
+  every broken bound, and reject an empty contract;
+  policy choice picks the passing policy closest to a
+  declared padding target. The audit grades recorded
+  packed sequences: coverage exactly once, tiling with
+  separators only where a document ends, overflow,
+  claimed padding, restarted position ids, isolated
+  attention, and masked padding labels, with missing,
+  truncated, gapped, duplicated, and past the end
+  coverage, separator faults, and splits where
+  splitting was not allowed each named. Flags that
+  cannot matter on single document or full sequences do
+  not fail a record, and a required flag left unrecorded
+  where it matters reads unknown.
+- Seeded eval in `sequence_packing_eval.py` with runner
+  `eval/run_sequence_packing_eval.py` and example
+  `examples/run_sequence_packing_example.py`. At seed
+  42, 10 scenarios per family, a zero contamination
+  contract chose one per sequence at padding 0.800, a
+  streaming contract chose next fit at padding 0.122, a
+  probe budget chose first fit at 30.0 mean probes
+  where best fit packs identically at 44.8, medium
+  documents chose best fit at padding 0.080, offline
+  longest first chose first fit decreasing at padding
+  0.020, and a near zero padding cap chose concatenate
+  split at padding 0.003 with 147 split documents and
+  0.715 contaminated. Fault injection detected 200 of
+  200 trials across clean records and 19 named fault
+  kinds, and 60 clean near misses produced no false
+  positives.
+- 42 new tests, 1206 total. Limits are stated in the
+  module: declared document lengths, not text, one
+  sequence length and separator rule, probe counts for
+  the stated open sequence search rather than an
+  indexed implementation, and an audit that checks
+  recorded segments and flags, not the mask a run
+  secretly built.
+
 ## 0.33.0 - 2027-01-01
 
 Learning rate schedule contracts. Warmup, peak, decay

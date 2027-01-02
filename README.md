@@ -32,6 +32,9 @@ full, uniform, and peak optimal segment policies,
 learning rate schedule contracts with constant, cosine,
 linear, exponential, inverse square root, and warmup
 stable decay policies,
+sequence packing contracts with one per sequence, next
+fit, first fit, best fit, first fit decreasing, and
+concatenate split policies,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -115,6 +118,8 @@ python3 eval/run_context_parallel_eval.py
 python3 examples/run_context_parallel_example.py
 python3 eval/run_activation_checkpoint_eval.py
 python3 examples/run_activation_checkpoint_example.py
+python3 eval/run_sequence_packing_eval.py
+python3 examples/run_sequence_packing_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -2912,6 +2917,113 @@ and an audit that checks recorded rates, not the rates
 a run secretly applied. Read the numbers as a policy
 gate and an audit check, not a training measurement.
 
+## Sequence packing contracts
+
+Packing decides what a training step actually contains,
+and every common way to get it wrong is silent: training
+still runs, loss still moves, and the model trains on a
+different token stream from the one that was declared.
+Contamination is the first trap. Two documents in one
+sequence are only independent if attention is masked
+across the boundary and position ids restart there; a
+packer that concatenates documents under a plain causal
+mask trains every later document as a continuation of
+the one before it, and one that resets the mask but not
+the positions hands the second document rotary offsets
+from the middle of a sequence it never started.
+Accounting is the second: padding tokens that keep
+their labels train the model to predict pad, a dropped
+separator merges two texts into one, a split document
+without a continuation record loses its tail or trains
+it twice, and a long document quietly truncated to fit
+looks exactly like a document that was always that
+length. Waste is the third, and it cuts against the
+first two: the cheapest packer by padding is usually
+the one that splits the most documents and contaminates
+the most tokens, so padding alone cannot grade a policy.
+
+`SequencePackingPlanner` replays six policies, one per
+sequence, next fit, first fit, best fit, first fit
+decreasing, and concatenate split, over one
+declaration: documents by id and token length, the
+sequence length, separator tokens after each completed
+document, and whether documents may split across
+sequences. A separator sits inside the sequence that
+ends the document and never follows a split
+continuation. A document too long for one sequence is
+split into full sequence chunks when splitting is
+allowed and rejected at declaration time when it is
+not, so truncation stays a caller decision. Plans
+report sequences against the capacity lower bound,
+padding fraction and utilization, split documents,
+tokens sitting after a different document that would
+attend across the boundary under a plain causal mask,
+whether reading and placement order match the declared
+order, peak open sequences, mean open sequences
+examined per placement, and the packed sequences with
+segment offsets. A `SequencePackingContract` bounds
+padding, utilization, sequences, excess over the lower
+bound, split documents, contaminated fraction, peak
+open sequences, and mean probes, can require declared
+reading or placement order, names every broken bound,
+and rejects an empty contract; policy choice keeps
+passing policies and picks the one closest to a
+declared padding target, or the earliest candidate when
+no target is declared. `audit_packed_sequences` grades
+recorded packed sequences: every document token covered
+exactly once when completeness is required, segments
+tiling their sequence with separators only where a
+document ends, no overflow, claimed padding matching
+the tiling, and multi document sequences recording
+restarted position ids and isolated attention while
+padded sequences record masked padding labels. A
+document absent entirely, covered only to a prefix,
+gapped in the middle, overlapped and trained twice,
+reaching past its own end, missing or carrying a
+spurious separator, split where splitting was not
+allowed, and each silent flag failure get their own
+finding kind. Flags that cannot matter do not fail a
+record: a single document sequence need not reset
+positions or isolate attention, and a full sequence has
+no padding labels to mask. A required flag left
+unrecorded where it matters reads `unknown`, as does
+thin or partial evidence.
+
+In the seeded eval below, short documents under a
+contract forbidding any contaminated token chose the
+padded baseline in every scenario at padding 0.800,
+which is the price of isolation without mask support.
+A streaming contract holding one sequence open in
+declared order chose next fit at padding 0.122. A two
+size document mix where first fit and best fit pack
+identically chose first fit under a probe budget, 30.0
+mean probes against 44.8 for best fit examining every
+open sequence. Medium documents in declared order chose
+best fit at padding 0.080, the same mix packed offline
+longest first chose first fit decreasing at padding
+0.020 under a cap only sorting meets, and a padding cap
+of 0.01 chose concatenate split at padding 0.003 with
+147 split documents and 0.715 of tokens contaminated.
+Seeded fault injection failed every injected fault in
+every scenario and named the expected kind each time,
+19 fault kinds covering missing, truncated, gapped, and
+duplicated coverage, unknown documents, segments past
+the end of a document, offset, separator, overflow, and
+padding faults, splits where splitting was not allowed,
+and the position, attention, and padding label flags,
+with clean records passing. Sixty clean near misses
+next to those faults, flags that cannot matter, an
+exact fit full sequence, a separator only on the final
+segment of a split document, zero separator packing,
+and partial evidence reading unknown, produced no
+false positives. The limits are plain: declared
+document lengths, not text, one sequence length and
+separator rule, a stated open sequence search behind
+the probe counts, and an audit that checks recorded
+segments and flags, not the mask a run secretly built.
+Read the numbers as a policy gate and an audit check,
+not a training measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -4440,6 +4552,69 @@ from a training cluster, and detection means the audit
 named the finding in a trace that recorded the fault.
 Nothing trained, and the module says so.
 
+## Evaluation: sequence packing contracts
+
+`eval/run_sequence_packing_eval.py` replays each seeded
+family under all six policies: short documents under a
+zero contamination contract, a streaming loader holding
+one sequence open in declared order, a two size mix
+under a bin probe budget, medium documents packed in
+declared order, the same medium mix packed offline
+longest first, and a concatenated stream under a near
+zero padding cap, 10 scenarios per family at seed 42
+with document lengths redrawn per scenario. Shapes are
+scenario inputs, not measurements from a training run.
+Each family carries its own contract. A second seeded
+pass injects one named fault at a time into clean
+recorded packed sequences, and a third runs clean near
+misses next to those faults.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Padding chosen | Sequences | Contaminated | Split | Probes | Chosen |
+|---|---|---|---|---|---|---|
+| isolated_padded_baseline | 0.800 | 300 | 0.000 | 0 | 0.0 | one_per_sequence 10/10 |
+| streaming_next_fit | 0.122 | 68 | 0.729 | 0 | 1.0 | next_fit 10/10 |
+| first_fit_probe_budget | 0.059 | 60 | 0.396 | 0 | 30.0 | first_fit 10/10 |
+| best_fit_tight_packing | 0.080 | 160 | 0.305 | 0 | 76.0 | best_fit 10/10 |
+| decreasing_offline_packing | 0.020 | 148 | 0.338 | 0 | 71.9 | first_fit_decreasing 10/10 |
+| concatenate_zero_padding | 0.003 | 149 | 0.715 | 147 | 0.0 | concatenate_split 10/10 |
+
+Seeded fault injection detected 200 of 200 trials: clean
+records passed, and cross document attention, duplicate
+sequence index, duplicate tokens, empty sequence,
+invalid segment, invalid sequence index, missing
+document, missing tokens, offset mismatch, padding
+labels unmasked, padding mismatch, position not reset,
+segment beyond document, separator missing, sequence
+overflow, split not allowed, spurious separator,
+truncated document, and unknown document each failed
+and named the expected kind in every scenario. Clean
+near misses ran 60 of 60 as expected with no false
+positives: an exact fit full sequence with the padding
+label flag false, single document sequences with the
+position and attention flags false or unrecorded, a
+split document with its separator only on the final
+segment, zero separator packing, and partial records
+reading unknown.
+
+Read the first and last rows together. Isolation
+without mask support costs 0.800 padding, and near zero
+padding costs 147 split documents with 0.715 of tokens
+sitting after a different document, so the contract has
+to bound padding, splits, and contamination together
+before any one number means anything. The middle rows
+are the operating points between them, and the probe
+column is the packing cost itself: best fit examines
+every open sequence for every document, which is why
+the two size family can separate it from first fit on
+search cost while both pack identically. Fault
+injection is synthetic corruption of the record, not an
+observation from a training cluster, and detection
+means the audit named the finding in a trace that
+recorded the fault. Nothing trained, and the module
+says so.
+
 ## Project layout
 
 ```
@@ -4550,6 +4725,14 @@ agent_loop_runtime/
                   stable decay policies, area and
                   plateau accounting, recorded step
                   audit with named schedule bugs
+  sequence_packing.py
+                  sequence packing contracts, one per
+                  sequence, next fit, first fit, best
+                  fit, first fit decreasing, and
+                  concatenate split policies, padding,
+                  split, contamination, open sequence
+                  and probe accounting, recorded
+                  packed sequence audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -4610,6 +4793,8 @@ agent_loop_runtime/
                   seeded activation checkpointing eval
   lr_schedule_eval.py
                   seeded learning rate schedule eval
+  sequence_packing_eval.py
+                  seeded sequence packing eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -4672,11 +4857,27 @@ eval/run_activation_checkpoint_eval.py
 examples/run_activation_checkpoint_example.py
 eval/run_lr_schedule_eval.py
 examples/run_lr_schedule_example.py
+eval/run_sequence_packing_eval.py
+examples/run_sequence_packing_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Sequence packing planning is accounting over declared
+  document lengths, not a training measurement. It
+  cannot say whether documents should share a sequence,
+  whether the separator is the right token, or whether
+  a split document still teaches anything, and padding
+  fraction is not a quality or throughput prediction.
+  One sequence length and separator rule cover the whole
+  declaration, with no curriculum order, length grouped
+  batches, per source rules, or packing across data
+  parallel ranks. Probe counts describe the stated open
+  sequence search, not an indexed implementation, and
+  the audit checks recorded segments, offsets, and
+  flags, not a mask or label set a run built differently
+  from its records.
 - Learning rate schedule planning is accounting over a
   declared schedule shape, not a training measurement.
   It cannot say whether the peak, warmup length, or

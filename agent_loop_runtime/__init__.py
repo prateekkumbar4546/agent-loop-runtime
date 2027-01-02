@@ -373,9 +373,27 @@ from .lr_schedule import (
     lr_at,
     phase_at,
 )
+from .sequence_packing import (
+    PACKING_FINDING_KINDS,
+    PACKING_POLICIES,
+    PackDocument,
+    PackedSegmentRecord,
+    PackedSequenceRecord,
+    PlannedPackSegment,
+    PlannedPackedSequence,
+    SequencePackingAudit,
+    SequencePackingContract,
+    SequencePackingFinding,
+    SequencePackingPlan,
+    SequencePackingPlanner,
+    SequencePackingPolicyChoice,
+    SequencePackingReport,
+    SequencePackingRequest,
+    audit_packed_sequences,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.33.0"
+__version__ = "0.34.0"
 
 __all__ = [
     "Action",
@@ -702,4 +720,20 @@ __all__ = [
     "audit_lr_records",
     "lr_at",
     "phase_at",
+    "PACKING_FINDING_KINDS",
+    "PACKING_POLICIES",
+    "PackDocument",
+    "PackedSegmentRecord",
+    "PackedSequenceRecord",
+    "PlannedPackSegment",
+    "PlannedPackedSequence",
+    "SequencePackingAudit",
+    "SequencePackingContract",
+    "SequencePackingFinding",
+    "SequencePackingPlan",
+    "SequencePackingPlanner",
+    "SequencePackingPolicyChoice",
+    "SequencePackingReport",
+    "SequencePackingRequest",
+    "audit_packed_sequences",
 ]
