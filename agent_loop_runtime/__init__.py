@@ -391,9 +391,26 @@ from .sequence_packing import (
     SequencePackingRequest,
     audit_packed_sequences,
 )
+from .grad_clip import (
+    GRAD_CLIP_FINDING_KINDS,
+    GRAD_CLIP_POLICIES,
+    GradClipAudit,
+    GradClipContract,
+    GradClipFinding,
+    GradClipPlan,
+    GradClipPlanner,
+    GradClipPolicyChoice,
+    GradClipReport,
+    GradClipRequest,
+    GradClipStepRecord,
+    GradClipTensorRecord,
+    GradTensor,
+    PlannedTensorClip,
+    audit_grad_clip_records,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.34.0"
+__version__ = "0.35.0"
 
 __all__ = [
     "Action",
@@ -736,4 +753,19 @@ __all__ = [
     "SequencePackingReport",
     "SequencePackingRequest",
     "audit_packed_sequences",
+    "GRAD_CLIP_FINDING_KINDS",
+    "GRAD_CLIP_POLICIES",
+    "GradClipAudit",
+    "GradClipContract",
+    "GradClipFinding",
+    "GradClipPlan",
+    "GradClipPlanner",
+    "GradClipPolicyChoice",
+    "GradClipReport",
+    "GradClipRequest",
+    "GradClipStepRecord",
+    "GradClipTensorRecord",
+    "GradTensor",
+    "PlannedTensorClip",
+    "audit_grad_clip_records",
 ]

@@ -35,6 +35,8 @@ stable decay policies,
 sequence packing contracts with one per sequence, next
 fit, first fit, best fit, first fit decreasing, and
 concatenate split policies,
+gradient clipping contracts with no clip, global norm,
+per tensor norm, value clamp, and adaptive policies,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -120,6 +122,8 @@ python3 eval/run_activation_checkpoint_eval.py
 python3 examples/run_activation_checkpoint_example.py
 python3 eval/run_sequence_packing_eval.py
 python3 examples/run_sequence_packing_example.py
+python3 eval/run_grad_clip_eval.py
+python3 examples/run_grad_clip_example.py
 python3 -m unittest discover -s tests
 ```
 
@@ -3024,6 +3028,113 @@ segments and flags, not the mask a run secretly built.
 Read the numbers as a policy gate and an audit check,
 not a training measurement.
 
+## Gradient clipping contracts
+
+Clipping decides how much of a gradient step survives,
+and the common mistakes are silent: training still runs,
+loss still moves, and the update that lands is not the
+update that was declared. A global norm cap computed
+over the wrong parameter list leaves the tensors that
+spike outside the cap. A per tensor cap read as a global
+cap lets the total norm grow with the square root of
+the tensor count. Elementwise value clamping rotates
+the update toward its small coordinates, because only
+the large ones are cut. Adaptive clipping by the ratio
+of gradient norm to weight norm protects small weights,
+but only when bias and norm parameters are excluded the
+way the method requires and the weight norm floor is
+the declared one rather than zero. None of these raise.
+Each one trains a slightly different model than the
+configuration says.
+
+`GradClipPlanner` replays five policies, no clip, global
+norm, per tensor norm, value clamp, and adaptive, over
+one declaration: tensors by name with an element count,
+a gradient norm, the largest absolute gradient element,
+a weight norm, and whether the tensor is excluded from
+clipping, plus the cap each policy needs. Excluded
+tensors are never scaled and never enter the global
+pool norm under any policy, so a global cap bounds the
+pool, not the total, and the plan reports both. Value
+clamping is exact only when each included tensor
+declares an absolute value histogram consistent with
+its norm, count, and largest element, because a norm
+and a maximum do not determine how much of the norm
+sits above the clamp; a declaration without histograms
+reports that policy as not runnable rather than
+estimating it. Plans report the pool and total norm
+before and after, the retained fraction of the total
+norm, the direction cosine between the declared
+gradient and the clipped one, clipped tensor and
+element counts, the coefficient range, the largest
+tensor norm and element after, the excluded share of
+the declared norm, and, when a learning rate is
+declared, the update norm and the largest per tensor
+update to weight ratio. A `GradClipContract` bounds the
+pool and total norm after, retained fraction, direction
+cosine, clipped tensors, largest tensor norm and
+element after, and update to weight ratio, can require
+the direction to be preserved, names every broken
+bound, and rejects an empty contract; policy choice
+keeps passing policies and picks the one closest to a
+declared total norm target, or the earliest candidate
+when no target is declared. `audit_grad_clip_records`
+grades one recorded step against the declaration and
+the policy the run claims it used: missing, duplicated,
+and unknown tensors, a recorded norm before that does
+not match the declaration, a coefficient or norm after
+that does not match the policy, a clipped flag that
+disagrees, an excluded tensor scaled anyway, a norm
+after still above the cap the policy promises, a
+coefficient above one that scaled the gradient up, a
+largest element above the clamp, and claimed totals or
+a claimed direction cosine that do not match the
+records they summarise each get their own finding kind.
+A norm after left unrecorded reads `unknown`, as does a
+step with no records at all, rather than passing by
+vacuity.
+
+In the seeded eval below, a step the contract demands
+survive almost whole chose no clip at retained 1.000.
+A spike under a pool cap with the direction required
+preserved chose global norm at retained 0.049 and
+cosine 1.000, which is the price of one coefficient
+for every tensor. Twenty moderate tensors chose per
+tensor norm at retained 0.497 where a global cap at the
+same threshold retains about a ninth, and the total
+after sits at 4.472, the cap times the square root of
+the tensor count. Outlier elements that dominate the
+largest element but not the norm chose value clamping
+at retained 0.708 and cosine 0.741, the rotation that
+cutting only large coordinates buys. Small weights
+under an update to weight ratio bound chose adaptive
+clipping at retained 0.166, and excluded bias and norm
+tensors with large gradients chose global norm with a
+total after of 11.226 against a pool cap of 1, because
+the excluded share was never inside the cap. Seeded
+fault injection failed every injected fault in every
+scenario and named the expected kind each time, 14
+fault kinds covering missing, duplicated, and unknown
+tensors, norm, coefficient, flag, and largest element
+mismatches, an excluded tensor scaled anyway, a norm
+above the promised cap, a coefficient that scales the
+gradient up, and claimed totals and cosine that do not
+match, with clean records passing. Sixty clean near
+misses next to those faults, a pool exactly at the cap,
+a zero gradient tensor, an excluded tensor far above
+the cap left unscaled, a norm after left unrecorded
+reading unknown, a largest element exactly at the
+clamp, and coefficients left unrecorded where the norms
+still grade the step, produced no false positives. The
+limits are plain: declared norms, not gradients, one
+cap set for the whole declaration, value clamping exact
+only over a declared histogram, and an audit that
+checks recorded norms and coefficients against the
+declared policy, not gradients a run clipped
+differently from its records. Read the numbers as a
+policy gate and an audit check, not a training
+measurement. No model, optimizer, or GPU ran.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -4615,6 +4726,69 @@ means the audit named the finding in a trace that
 recorded the fault. Nothing trained, and the module
 says so.
 
+## Evaluation: gradient clipping contracts
+
+`eval/run_grad_clip_eval.py` replays each seeded family
+under all five policies: a trusted step the contract
+demands survive almost whole, a spike under a pool cap
+with the direction required preserved, twenty moderate
+tensors under a per tensor cap, outlier elements under
+a largest element bound, small weights under an update
+to weight ratio bound, and excluded bias and norm
+tensors outside the pool a global cap governs, 10
+scenarios per family at seed 42 with gradient norms
+redrawn per scenario. Shapes are scenario inputs, not
+measurements from a training run. Each family carries
+its own contract. A second seeded pass injects one
+named fault at a time into clean recorded clipping
+steps, and a third runs clean near misses next to those
+faults.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Retained chosen | Cosine | Total after | Clipped | Chosen |
+|---|---|---|---|---|---|
+| trusted_step_no_clip | 1.000 | 1.000 | 1.729 | 0.0 | no_clip 10/10 |
+| global_direction_preserved | 0.049 | 1.000 | 1.000 | 9.0 | global_norm 10/10 |
+| per_tensor_spike_isolation | 0.497 | 0.998 | 4.472 | 20.0 | per_tensor_norm 10/10 |
+| value_outlier_clamp | 0.708 | 0.741 | 4.905 | 6.0 | value 10/10 |
+| adaptive_update_ratio | 0.166 | 0.948 | 1.077 | 6.0 | adaptive 10/10 |
+| excluded_pool_cap | 0.735 | 0.790 | 11.226 | 5.0 | global_norm 10/10 |
+
+Seeded fault injection detected 150 of 150 trials: clean
+records passed, and clipped flag mismatch, coefficient
+mismatch, cosine mismatch, duplicate tensor, excluded
+tensor clipped, max abs above clamp, max abs mismatch,
+missing tensor, norm above cap, norm after mismatch,
+norm before mismatch, scaled up, total mismatch, and
+unknown tensor each failed and named the expected kind
+in every scenario. Clean near misses ran 60 of 60 as
+expected with no false positives: a pool exactly at the
+cap, a zero gradient tensor, an excluded tensor far
+above the cap left unscaled, a norm after left
+unrecorded reading unknown, a largest element exactly
+at the clamp, and coefficients left unrecorded where
+the norms still grade the step.
+
+Read the second and last rows together. The same global
+policy that preserves direction exactly at retained
+0.049 leaves a total norm after of 11.226 when excluded
+tensors carry most of the gradient, because the cap
+governs the pool it was computed over and nothing else,
+so a contract has to bound the pool, the total, and the
+excluded share together before one number means
+anything. The middle rows are the trade each other
+policy makes: per tensor caps retain more and let the
+total grow with the tensor count, value clamping
+retains the most under a largest element bound and
+rotates the direction the most, and adaptive clipping
+is the only policy that bounds the update against the
+weight it lands on. Fault injection is synthetic
+corruption of the record, not an observation from a
+training cluster, and detection means the audit named
+the finding in a trace that recorded the fault. Nothing
+trained, and the module says so.
+
 ## Project layout
 
 ```
@@ -4733,6 +4907,13 @@ agent_loop_runtime/
                   split, contamination, open sequence
                   and probe accounting, recorded
                   packed sequence audit
+  grad_clip.py    gradient clipping contracts, no clip,
+                  global norm, per tensor norm, value
+                  clamp, and adaptive policies, pool
+                  versus total norm, retained fraction
+                  and direction cosine accounting,
+                  excluded tensor handling, recorded
+                  step audit
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -4795,6 +4976,8 @@ agent_loop_runtime/
                   seeded learning rate schedule eval
   sequence_packing_eval.py
                   seeded sequence packing eval
+  grad_clip_eval.py
+                  seeded gradient clipping eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -4859,11 +5042,25 @@ eval/run_lr_schedule_eval.py
 examples/run_lr_schedule_example.py
 eval/run_sequence_packing_eval.py
 examples/run_sequence_packing_example.py
+eval/run_grad_clip_eval.py
+examples/run_grad_clip_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Gradient clipping planning is accounting over declared
+  tensor norms, not a training measurement. It cannot
+  say whether a cap suits the model, the batch, or the
+  loss scale, and retained fraction and direction cosine
+  are not quality predictions. One cap set covers the
+  whole declaration, with no per layer caps, gradient
+  centralisation, privacy noise, or clipping inside a
+  sharded optimizer step. Value clamping is exact only
+  over a declared absolute value histogram, and the
+  audit checks recorded norms, coefficients, and flags
+  against the declared policy, not gradients a run
+  clipped differently from its records.
 - Sequence packing planning is accounting over declared
   document lengths, not a training measurement. It
   cannot say whether documents should share a sequence,

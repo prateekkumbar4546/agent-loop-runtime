@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.35.0 - 2027-01-02
+
+Gradient clipping contracts. Clipping decides how much
+of a gradient step survives, and the common mistakes
+are silent: a global cap computed over the wrong
+parameter list leaves the spiking tensors outside it, a
+per tensor cap read as a global cap lets the total norm
+grow with the square root of the tensor count, value
+clamping rotates the update toward its small
+coordinates, and adaptive clipping only protects small
+weights when bias and norm parameters are excluded and
+the weight norm floor is the declared one. The policy
+that retains the most is usually the one that rotates
+the direction the most, so retained fraction alone
+cannot grade a clipping policy.
+
+- New `GradTensor`, `GradClipRequest`,
+  `GradClipPlanner`, `GradClipPlan`,
+  `GradClipContract`, `GradClipReport`,
+  `GradClipPolicyChoice`, `PlannedTensorClip`,
+  `GradClipTensorRecord`, `GradClipStepRecord`,
+  `GradClipFinding`, `GradClipAudit`, and
+  `audit_grad_clip_records` in `grad_clip.py`, pure
+  Python accounting and audit with no model, optimizer,
+  gradients, or GPU. Callers declare tensors by name
+  with an element count, gradient norm, largest
+  absolute element, weight norm, and an excluded flag,
+  plus the cap each policy needs. Five policies replay
+  the same declaration: no clip, global norm with one
+  coefficient over the included pool, per tensor norm,
+  value clamp exact over a declared absolute value
+  histogram and reported not runnable without one, and
+  adaptive clipping capped at a declared ratio of the
+  weight norm with a declared floor. Excluded tensors
+  are never scaled and never enter the pool norm, so
+  plans report pool and total norm separately, with
+  retained fraction, direction cosine, clipped tensor
+  and element counts, coefficient range, largest tensor
+  norm and element after, excluded norm share, and,
+  with a declared learning rate, update norm and the
+  largest update to weight ratio. Contracts bound pool
+  and total norm after, retained fraction, direction
+  cosine, clipped tensors, largest tensor norm and
+  element after, and update to weight ratio, can require
+  the direction preserved, name every broken bound, and
+  reject an empty contract; policy choice picks the
+  passing policy closest to a declared total norm
+  target. The audit grades one recorded step against
+  the claimed policy: missing, duplicated, and unknown
+  tensors, norm before, coefficient, norm after, flag,
+  and largest element mismatches, an excluded tensor
+  scaled anyway, a norm above the promised cap, a
+  coefficient that scales the gradient up, and claimed
+  totals or cosine that do not match the records each
+  named. A norm after left unrecorded reads unknown,
+  as does a step with no records.
+- Seeded eval in `grad_clip_eval.py` with runner
+  `eval/run_grad_clip_eval.py` and example
+  `examples/run_grad_clip_example.py`. At seed 42, 10
+  scenarios per family, a trusted step chose no clip at
+  retained 1.000, a spike under a pool cap with the
+  direction required preserved chose global norm at
+  retained 0.049 and cosine 1.000, twenty moderate
+  tensors chose per tensor norm at retained 0.497 with
+  total after 4.472, outlier elements chose value
+  clamping at retained 0.708 and cosine 0.741, small
+  weights under an update to weight ratio bound chose
+  adaptive clipping at retained 0.166, and excluded
+  bias and norm tensors chose global norm with total
+  after 11.226 against a pool cap of 1. Fault injection
+  detected 150 of 150 trials across clean records and
+  14 named fault kinds, and 60 clean near misses
+  produced no false positives.
+- 46 new tests, 1252 total. Limits are stated in the
+  module: declared norms, not gradients, one cap set
+  for the whole declaration, value clamping exact only
+  over a declared histogram, and an audit that checks
+  recorded norms and coefficients, not the gradients a
+  run secretly clipped.
+
 ## 0.34.0 - 2027-01-02
 
 Sequence packing contracts. Packing decides what a
