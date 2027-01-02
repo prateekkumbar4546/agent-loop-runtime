@@ -356,9 +356,26 @@ from .activation_checkpoint import (
     PlannedSegment,
     audit_activation_checkpoint_layers,
 )
+from .lr_schedule import (
+    LR_SCHEDULE_FINDING_KINDS,
+    LR_SCHEDULE_PHASES,
+    LR_SCHEDULE_POLICIES,
+    LrScheduleAudit,
+    LrScheduleContract,
+    LrScheduleFinding,
+    LrSchedulePlan,
+    LrSchedulePlanner,
+    LrSchedulePolicyChoice,
+    LrScheduleReport,
+    LrScheduleRequest,
+    LrStepRecord,
+    audit_lr_records,
+    lr_at,
+    phase_at,
+)
 from .trace import ReplayReport, Trace, TraceEvent, replay_trace
 
-__version__ = "0.32.0"
+__version__ = "0.33.0"
 
 __all__ = [
     "Action",
@@ -656,4 +673,33 @@ __all__ = [
     "audit_context_parallel_steps",
     "merge_attention_partials",
     "partial_from_logits",
+    "ACTIVATION_CHECKPOINT_FINDING_KINDS",
+    "ACTIVATION_CHECKPOINT_POLICIES",
+    "ActivationCheckpointAudit",
+    "ActivationCheckpointContract",
+    "ActivationCheckpointFinding",
+    "ActivationCheckpointLayerRecord",
+    "ActivationCheckpointPlan",
+    "ActivationCheckpointPlanner",
+    "ActivationCheckpointPolicyChoice",
+    "ActivationCheckpointReport",
+    "ActivationCheckpointRequest",
+    "CheckpointLayer",
+    "PlannedSegment",
+    "audit_activation_checkpoint_layers",
+    "LR_SCHEDULE_FINDING_KINDS",
+    "LR_SCHEDULE_PHASES",
+    "LR_SCHEDULE_POLICIES",
+    "LrScheduleAudit",
+    "LrScheduleContract",
+    "LrScheduleFinding",
+    "LrSchedulePlan",
+    "LrSchedulePlanner",
+    "LrSchedulePolicyChoice",
+    "LrScheduleReport",
+    "LrScheduleRequest",
+    "LrStepRecord",
+    "audit_lr_records",
+    "lr_at",
+    "phase_at",
 ]

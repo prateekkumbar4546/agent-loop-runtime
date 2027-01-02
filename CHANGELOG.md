@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.33.0 - 2027-01-01
+
+Learning rate schedule contracts. Warmup, peak, decay
+shape, and floor decide how large every update in a
+run is, and the common mistakes are silent: decay
+progress measured from step one instead of the end of
+warmup spends part of the decay before the peak is
+reached, a decay to zero instead of the declared floor
+anneals harder than planned where the final weights
+are settled, and a warmup stable decay plateau that
+quietly drifts is not a plateau a later decay can
+branch from. Cosine and linear decay also spend the
+same discrete area under a one indexed step convention,
+so area alone cannot tell a decay that lingers near
+peak from one that leaves it at once.
+
+- New `LrScheduleRequest`, `LrSchedulePlanner`,
+  `LrSchedulePlan`, `LrScheduleContract`,
+  `LrScheduleReport`, `LrSchedulePolicyChoice`,
+  `LrStepRecord`, `LrScheduleFinding`,
+  `LrScheduleAudit`, `lr_at`, `phase_at`, and
+  `audit_lr_records` in `lr_schedule.py`, pure Python
+  accounting and audit with no model, optimizer, or
+  gradients. Callers declare total steps, peak and
+  minimum rate, warmup steps and start rate, the decay
+  fraction a wsd schedule reserves at the end, the
+  final fraction an exponential decay aims at, and
+  optionally tokens per step. Six policies replay the
+  same declaration: constant, cosine, linear,
+  exponential, inverse square root, and warmup stable
+  decay. Steps are one indexed, the last warmup step
+  trains at peak exactly, and the final step sits on
+  the floor for cosine, linear, and wsd. Plans report
+  first, peak attained, minimum attained, and final
+  rate, rate sum and area fraction of running at peak,
+  mean rate, steps at peak, fractions of steps above
+  ninety and fifty percent of peak, half peak step,
+  decay start step, sampled rates, and token totals.
+  Contracts bound peak, final rate from both sides,
+  area fraction from both sides, warmup fraction,
+  steps at peak, and the above ninety percent fraction
+  from both sides, can require the final rate on the
+  floor, name every broken bound, and reject an empty
+  contract; policy choice picks the passing policy
+  closest to a declared area target. The audit grades
+  recorded steps: completeness, rates recomputed within
+  tolerance, claimed phase, and cumulative tokens, and
+  a wrong rate is diagnosed against the usual suspects
+  first, so off by one counters, decay without the
+  warmup offset, zero floor decay, stable phase drift,
+  peak reached early in warmup, rates above peak or
+  below the floor, and a final step that never reached
+  the floor each get their own finding kind, with thin
+  or partial evidence reading unknown. The activation
+  checkpointing names missing from the package
+  `__all__` are also listed there now.
+- Seeded eval in `lr_schedule_eval.py` with runner
+  `eval/run_lr_schedule_eval.py` and example
+  `examples/run_lr_schedule_example.py`. At seed 42, 10
+  scenarios per family, a long pretrain contract chose
+  cosine in every scenario at area 0.548 with 0.211 of
+  steps above ninety percent of peak, a short fine
+  tune chose linear, a continual pretrain chose wsd
+  holding peak for 7605 steps at area 0.885, an
+  inverse square root family chose inverse square
+  root at final ratio 0.223, a low area fine tune
+  chose exponential at area 0.396, and a run that never
+  anneals chose constant. Fault injection detected
+  150 of 150 trials across clean records and 14 named
+  fault kinds.
+- 35 new tests, 1164 total. Limits are stated in the
+  module: a declared schedule shape, not a training
+  run, one schedule for the whole run with no per
+  group multipliers, restarts, or loss driven changes,
+  one declared tokens per step figure, and an audit
+  that checks recorded rates, not rates applied
+  through an undeclared multiplier.
+
 ## 0.32.0 - 2027-01-01
 
 Activation checkpointing contracts. The activations saved

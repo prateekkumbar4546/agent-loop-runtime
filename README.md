@@ -29,6 +29,9 @@ context parallel ring attention contracts with
 contiguous, zigzag, and striped sequence cuts,
 activation checkpointing contracts with selective,
 full, uniform, and peak optimal segment policies,
+learning rate schedule contracts with constant, cosine,
+linear, exponential, inverse square root, and warmup
+stable decay policies,
 guardrails including per-tool circuit breakers and
 rate limits, a failure taxonomy, trace
 recording with replay, and checkpoint and resume.
@@ -2807,6 +2810,108 @@ random state was recorded as saved, not that the restored state
 was the right one. Read the numbers as a policy gate and an audit
 check, not a training measurement.
 
+## Learning rate schedule contracts
+
+A learning rate schedule is a small function with an
+outsized blast radius, and every common way to get one
+wrong is silent: training still runs, loss still moves,
+and the run that comes out is a different run from the
+one that was declared. Indexing is the first trap.
+Whether step zero or step one is the first optimizer
+step, whether warmup divides by the warmup length or
+one more, and whether decay progress starts at the end
+of warmup or at the start of the run each shift the
+whole curve; a decay that measures progress from step
+one while warmup is also running spends part of its
+decay before the peak is reached, so the peak lasts one
+step. The floor is the second: a cosine decay declared
+to end at ten percent of peak that actually decays to
+zero anneals harder than declared in exactly the phase
+where the final weights are settled, and a final rate
+that never reaches the floor leaves the run hotter than
+planned. The plateau is the third: warmup stable decay
+schedules hold the peak for most of the run so a
+checkpoint can branch into a short decay later, and a
+stable phase that quietly drifts is not a plateau.
+
+`LrSchedulePlanner` replays six policies, constant,
+cosine, linear, exponential, inverse square root, and
+warmup stable decay, over one declaration: total steps,
+peak and minimum rate, warmup steps and the rate warmup
+starts from, the decay fraction a wsd schedule reserves
+at the end, the final fraction an exponential decay
+aims at, and optionally tokens per step. Steps are one
+indexed optimizer steps and the rate at a step is the
+rate that step trains with, so the last warmup step
+trains at peak exactly and the final step sits exactly
+on the floor for cosine, linear, and wsd. Plans report
+first, peak attained, minimum attained, and final rate,
+the sum of rates over steps and its fraction of running
+at peak throughout, mean rate, steps at peak, the
+fraction of steps above ninety and fifty percent of
+peak, the first post warmup step at or below half peak,
+the decay start step where one exists, sampled rates,
+and token totals when declared. Cosine and linear decay
+have the same discrete area under this convention, so
+the contract bounds the fraction of steps above ninety
+percent of peak separately: the shapes spend their area
+at different times. An `LrScheduleContract` bounds peak,
+final rate from both sides, area fraction from both
+sides, warmup fraction, steps at peak, and the above
+ninety percent fraction from both sides, can require
+the final rate to sit on the declared floor, names
+every broken bound, and rejects an empty contract;
+policy choice keeps passing policies and picks the one
+closest to a declared area target, or the earliest
+candidate when no target is declared.
+`audit_lr_records` grades recorded per step evidence
+against a declared policy: every step records exactly
+once when completeness is required, the recorded rate
+recomputes within a caller tolerance, a claimed phase
+matches the phase the step is in, and claimed cumulative
+tokens match steps times tokens per step. When a rate
+is wrong the audit tests the usual suspects first, so
+an off by one counter, decay measured from the start
+of the run, decay to zero instead of the floor, drift
+inside a stable plateau, peak reached early in warmup,
+a rate above peak or below the floor, and a final step
+that never reached the floor each get their own finding
+kind instead of a bare mismatch. Findings are
+structured, and thin or partial evidence reads
+`unknown` rather than passing by vacuity.
+
+In the seeded eval below, a long pretrain contract that
+requires the final rate on the floor, caps area, and
+asks for at least fifteen percent of steps above ninety
+percent of peak chose cosine in every scenario, area
+0.548 with 0.211 of steps above ninety percent, where
+linear decay has the same area but only 0.111 of steps
+near peak. A short fine tune under the opposite bound
+chose linear. A continual pretrain contract requiring
+thousands of steps at peak and a final rate on the
+floor chose wsd, holding peak for 7605 steps at area
+0.885. An inverse square root family whose contract
+requires the final rate to stay between fifteen and
+thirty percent of peak chose inverse square root, final
+ratio 0.223. An exponential family under a low area cap
+chose exponential at area 0.396, and a run that
+deliberately never anneals chose constant. Seeded fault
+injection failed every injected fault in every scenario
+and named the expected kind each time, 14 fault kinds
+covering duplicate, missing, and unknown steps, wrong
+rates, off by one counters, decay without the warmup
+offset, zero floor decay, rates above peak and below
+the floor, peak reached early in warmup, phase and
+token mismatches, stable phase drift, and a final step
+that never reached the floor, with clean records
+passing. The limits are plain: a declared schedule
+shape, not a training run, one schedule for the whole
+run with no per group multipliers, restarts, or loss
+driven changes, one declared tokens per step figure,
+and an audit that checks recorded rates, not the rates
+a run secretly applied. Read the numbers as a policy
+gate and an audit check, not a training measurement.
+
 ## Failure taxonomy
 
 Every failure is classified into one `FailureKind`: `tool_not_found`,
@@ -4281,6 +4386,60 @@ cluster, and detection means the audit named the finding in a
 trace that recorded the fault. Nothing ran on a GPU, and the
 module says so.
 
+## Evaluation: learning rate schedule contracts
+
+`eval/run_lr_schedule_eval.py` replays each seeded
+family under all six policies: a long pretrain that
+wants cosine decay spending a fifth of its steps near
+peak, a short fine tune that wants linear decay to zero
+without lingering near peak, a continual pretrain that
+wants a wsd plateau a later decay can branch from, a
+transformer style run whose inverse square root decay
+is still well above zero at the end, a fine tune that
+wants the low area of exponential decay to its floor,
+and a short run that deliberately never anneals, 10
+scenarios per family at seed 42 with peak rate and
+warmup length jittered by up to five percent. Shapes
+are scenario inputs, not measurements from a training
+run. Each family carries its own contract. A second
+seeded pass injects one named fault at a time into
+clean recorded steps.
+
+Results for seed 42, 10 scenarios per family:
+
+| Family | Area chosen | Final ratio | Steps at peak | Above ninety | Chosen |
+|---|---|---|---|---|---|
+| long_pretrain_cosine | 0.548 | 0.100 | 1 | 0.211 | cosine 10/10 |
+| short_finetune_linear | 0.500 | 0.000 | 1 | 0.100 | linear 10/10 |
+| wsd_continual_pretrain | 0.885 | 0.050 | 7605 | 0.785 | wsd 10/10 |
+| inverse_sqrt_transformer | 0.372 | 0.223 | 1 | 0.017 | inverse_sqrt 10/10 |
+| exponential_decay_finetune | 0.396 | 0.100 | 1 | 0.048 | exponential 10/10 |
+| constant_no_anneal | 0.975 | 1.000 | 951 | 0.955 | constant 10/10 |
+
+Seeded fault injection detected 150 of 150 trials: clean
+records passed, and decay without warmup offset,
+duplicate step, final not at min, learning rate above
+peak, learning rate below min, missing step, off by
+one step, phase mismatch, stable phase drift, tokens
+mismatch, unknown step, warmup peak early, wrong
+learning rate, and zero floor instead of min each
+failed and named the expected kind in every scenario.
+
+Read the cosine and linear rows together. The two
+shapes spend the same total area, so an area bound
+alone cannot tell them apart; the fraction of steps
+above ninety percent of peak is what separates a decay
+that lingers near peak from one that leaves it at once,
+which is why the contract bounds both quantities. The
+wsd row is the opposite trade, most of the run at peak
+in exchange for a short final decay, and the inverse
+square root row shows a schedule that is still at
+0.223 of peak when the run ends. Fault injection is
+synthetic corruption of the record, not an observation
+from a training cluster, and detection means the audit
+named the finding in a trace that recorded the fault.
+Nothing trained, and the module says so.
+
 ## Project layout
 
 ```
@@ -4385,6 +4544,12 @@ agent_loop_runtime/
                   rematerialisation peak accounting,
                   recompute and memory saved contracts,
                   recorded layer audit
+  lr_schedule.py  learning rate schedule contracts,
+                  constant, cosine, linear, exponential,
+                  inverse square root, and warmup
+                  stable decay policies, area and
+                  plateau accounting, recorded step
+                  audit with named schedule bugs
   errors.py       failure taxonomy
   trace.py        trace recording and replay
   mock_model.py   deterministic mock and scripted models
@@ -4443,6 +4608,8 @@ agent_loop_runtime/
                   attention eval
   activation_checkpoint_eval.py
                   seeded activation checkpointing eval
+  lr_schedule_eval.py
+                  seeded learning rate schedule eval
 examples/run_examples.py
 examples/run_rate_limit_example.py
 examples/run_deadline_example.py
@@ -4503,11 +4670,28 @@ eval/run_context_parallel_eval.py
 examples/run_context_parallel_example.py
 eval/run_activation_checkpoint_eval.py
 examples/run_activation_checkpoint_example.py
+eval/run_lr_schedule_eval.py
+examples/run_lr_schedule_example.py
 tests/            unittest suite, no third-party packages
 ```
 
 ## Limitations
 
+- Learning rate schedule planning is accounting over a
+  declared schedule shape, not a training measurement.
+  It cannot say whether the peak, warmup length, or
+  decay shape suits the model, batch size, or data, and
+  area under the curve is not a quality prediction. One
+  schedule covers the whole run, with no per parameter
+  group multipliers, restarts, cyclic schedules, loss
+  spike interventions, or validation driven changes.
+  The step convention is one indexed optimizer steps
+  with the last warmup step at peak, so a framework
+  that steps the scheduler before the optimizer reads
+  as off by one. Tokens per step is one declared
+  figure, skipped when not declared, and the audit
+  checks recorded rates against the declared policy,
+  not rates applied through an undeclared multiplier.
 - Activation checkpointing planning is accounting over
   declared layer sizes and flop counts, not a training
   measurement. The peak holds every boundary while the
